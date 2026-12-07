@@ -18,6 +18,7 @@ type AttemptRow = {
   max_score: number;
   percent: number;
   submitted_at: string | null;
+  question_version?: number;
   student_id: number;
   student_name: string;
   student_email: string;
@@ -302,6 +303,7 @@ const QuizResponses = () => {
                             <tr>
                               <th className="px-4 py-3">Student</th>
                               <th className="px-4 py-3">Attempt</th>
+                              <th className="px-4 py-3">Quiz version</th>
                               <th className="px-4 py-3">Score</th>
                               <th className="px-4 py-3">Submitted</th>
                               <th className="px-4 py-3" />
@@ -320,6 +322,9 @@ const QuizResponses = () => {
                                   </div>
                                 </td>
                                 <td className="px-4 py-3 font-semibold text-slate-600">#{a.attempt_number}</td>
+                                <td className="px-4 py-3 text-slate-600">
+                                  {a.question_version && a.question_version > 0 ? `Version ${a.question_version}` : "Version 1"}
+                                </td>
                                 <td className="px-4 py-3">
                                   <span
                                     className={`inline-flex items-center gap-1 font-bold ${

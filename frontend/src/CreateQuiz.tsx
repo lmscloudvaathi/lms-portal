@@ -360,6 +360,7 @@ const CreateQuiz = () => {
   const [uploading, setUploading] = useState(false);
   const [uploadSuccess, setUploadSuccess] = useState(false);
   const [uploadedCount, setUploadedCount] = useState(0);
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -668,11 +669,26 @@ const CreateQuiz = () => {
     }
   };
 
-  const importExcel = async (file: File | null) => {
+  const hasExistingQuestions = () => questions.some((q) => q.prompt.trim());
+
+  const requestImport = (file: File | null) => {
     if (!file || !editingId) {
       triggerToast("Open a created quiz first, then upload the template.", "error");
       return;
     }
+    if (hasExistingQuestions()) {
+      setPendingImportFile(file);
+      return;
+    }
+    void importExcel(file, "replace");
+  };
+
+  const importExcel = async (file: File | null, mode: "replace" | "append") => {
+    if (!file || !editingId) {
+      triggerToast("Open a created quiz first, then upload the template.", "error");
+      return;
+    }
+    setPendingImportFile(null);
     setUploadSuccess(false);
     setUploadedCount(0);
     setUploading(true);
@@ -680,6 +696,7 @@ const CreateQuiz = () => {
     try {
       const form = new FormData();
       form.append("file", file);
+      form.append("mode", mode);
       // Do not set Content-Type manually — browser/axios must add the multipart boundary.
       const res = await axios.post(`${API_BASE_URL}/quizzes/${editingId}/import-excel`, form, {
         headers: authHeaders(),
@@ -901,7 +918,7 @@ const CreateQuiz = () => {
                 <FileSpreadsheet className="text-[#005EB8]" size={20} /> Upload quiz template
               </h2>
               <p className="mt-1 text-sm text-slate-600">
-                Download the template, fill questions with correct answers, then upload. This replaces the current questions.
+                Download the template, fill questions with correct answers, then upload. If this quiz already has questions, choose whether to remove the old ones or add the new ones.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -935,7 +952,7 @@ const CreateQuiz = () => {
                   onChange={(e) => {
                     const f = e.target.files?.[0] || null;
                     e.target.value = "";
-                    void importExcel(f);
+                    requestImport(f);
                   }}
                 />
               </label>
@@ -1191,6 +1208,39 @@ const CreateQuiz = () => {
           </div>
         </div>
         <QuizToast show={toast.show} type={toast.type} message={toast.message} />
+        {pendingImportFile && (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/55 px-4 backdrop-blur-[2px]">
+            <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
+              <h2 className="text-lg font-extrabold text-slate-800">This quiz already has questions</h2>
+              <p className="mt-2 text-sm text-slate-600">
+                Choose how to use the uploaded file. Student results already saved stay as they are.
+              </p>
+              <div className="mt-5 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => void importExcel(pendingImportFile, "replace")}
+                  className="rounded-xl bg-[#005EB8] px-4 py-2.5 text-sm font-bold text-white"
+                >
+                  Remove old questions and upload
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void importExcel(pendingImportFile, "append")}
+                  className="rounded-xl border border-[#005EB8] bg-white px-4 py-2.5 text-sm font-bold text-[#005EB8]"
+                >
+                  Add these questions with existing questions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingImportFile(null)}
+                  className="rounded-xl px-4 py-2 text-sm font-semibold text-slate-500"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         <QuizUploadOverlay
           uploading={uploading}
           success={uploadSuccess}

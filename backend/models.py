@@ -86,6 +86,8 @@ class Quiz(Base):
     duration = Column(Integer, nullable=True)  # minutes
     # null / 0 = unlimited attempts per student
     max_attempts = Column(Integer, nullable=True)
+    # Bumped when questions are replaced or appended so later attempts stay separate
+    question_version = Column(Integer, nullable=True, default=1)
     is_published = Column(Boolean, default=False)
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -122,6 +124,8 @@ class QuizQuestion(Base):
     explanation = Column(Text, nullable=True)
     justification = Column(Text, nullable=True)
     justification_link = Column(Text, nullable=True)
+    # False = retired after a replace; kept so old attempt answers still resolve
+    is_active = Column(Boolean, nullable=True, default=True)
 
     content_item = relationship("ContentItem", back_populates="quiz_questions")
     quiz = relationship("Quiz", back_populates="questions")
@@ -151,6 +155,7 @@ class QuizAttempt(Base):
     score = Column(Integer, default=0)
     max_score = Column(Integer, default=0)
     percent = Column(Integer, default=0)
+    question_version = Column(Integer, nullable=True, default=1)
     started_at = Column(DateTime, default=datetime.utcnow)
     submitted_at = Column(DateTime, default=datetime.utcnow)
 

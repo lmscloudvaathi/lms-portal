@@ -3,7 +3,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, or_, update
 from pydantic import BaseModel
 from jose import JWTError, jwt
 from datetime import datetime, timedelta
@@ -207,6 +207,22 @@ async def _ensure_quiz_columns(conn):
             await _sqlite_rebuild_quiz_nullable(conn)
         except Exception as e:
             logger.warning("SQLite quiz nullable rebuild skipped: %s", e)
+        extra = (
+            "ALTER TABLE quiz_questions ADD COLUMN is_active INTEGER DEFAULT 1",
+            "ALTER TABLE quizzes ADD COLUMN question_version INTEGER DEFAULT 1",
+            "ALTER TABLE quiz_attempts ADD COLUMN question_version INTEGER DEFAULT 1",
+        )
+        for stmt in extra:
+            try:
+                await conn.execute(text(stmt))
+            except Exception:
+                pass
+        try:
+            await conn.execute(text("UPDATE quiz_questions SET is_active = 1 WHERE is_active IS NULL"))
+            await conn.execute(text("UPDATE quizzes SET question_version = 1 WHERE question_version IS NULL"))
+            await conn.execute(text("UPDATE quiz_attempts SET question_version = 1 WHERE question_version IS NULL"))
+        except Exception:
+            pass
         return
 
     stmts = (
@@ -217,9 +233,12 @@ async def _ensure_quiz_columns(conn):
         "ALTER TABLE quiz_options ADD COLUMN IF NOT EXISTS match_key VARCHAR(64);",
         "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS image_url TEXT;",
         "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS max_attempts INTEGER;",
+        "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS question_version INTEGER DEFAULT 1;",
         "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS explanation TEXT;",
         "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS justification TEXT;",
         "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS justification_link TEXT;",
+        "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS is_active TINYINT(1) DEFAULT 1;",
+        "ALTER TABLE quiz_attempts ADD COLUMN IF NOT EXISTS question_version INTEGER DEFAULT 1;",
         "ALTER TABLE quiz_questions MODIFY content_item_id INT NULL;",
         "ALTER TABLE quiz_attempts MODIFY content_item_id INT NULL;",
     )
@@ -228,6 +247,12 @@ async def _ensure_quiz_columns(conn):
             await conn.execute(text(stmt))
         except Exception:
             pass
+    try:
+        await conn.execute(text("UPDATE quiz_questions SET is_active = 1 WHERE is_active IS NULL"))
+        await conn.execute(text("UPDATE quizzes SET question_version = 1 WHERE question_version IS NULL"))
+        await conn.execute(text("UPDATE quiz_attempts SET question_version = 1 WHERE question_version IS NULL"))
+    except Exception:
+        pass
 
 
 async def init_models():
@@ -3488,21 +3513,70 @@ def _grade_selection(
     return ok, (points if ok else 0)
 
 
-async def _load_quiz_questions(item_id: int, db: AsyncSession) -> List[models.QuizQuestion]:
-    res = await db.execute(
+def _active_quiz_question_clause():
+    return or_(models.QuizQuestion.is_active == True, models.QuizQuestion.is_active.is_(None))
+
+
+def _quiz_question_version(quiz: Optional[models.Quiz]) -> int:
+    try:
+        version = int(getattr(quiz, "question_version", None) or 1)
+    except (TypeError, ValueError):
+        version = 1
+    return version if version > 0 else 1
+
+
+def _attempt_question_version(attempt: models.QuizAttempt) -> int:
+    try:
+        version = int(getattr(attempt, "question_version", None) or 1)
+    except (TypeError, ValueError):
+        version = 1
+    return version if version > 0 else 1
+
+
+async def _load_quiz_questions(
+    item_id: int,
+    db: AsyncSession,
+    *,
+    active_only: bool = True,
+) -> List[models.QuizQuestion]:
+    stmt = (
         select(models.QuizQuestion)
         .options(selectinload(models.QuizQuestion.options))
         .where(models.QuizQuestion.content_item_id == item_id)
         .order_by(models.QuizQuestion.order, models.QuizQuestion.id)
     )
+    if active_only:
+        stmt = stmt.where(_active_quiz_question_clause())
+    res = await db.execute(stmt)
     return list(res.scalars().all())
 
 
-async def _load_bank_quiz_questions(quiz_id: int, db: AsyncSession) -> List[models.QuizQuestion]:
-    res = await db.execute(
+async def _load_bank_quiz_questions(
+    quiz_id: int,
+    db: AsyncSession,
+    *,
+    active_only: bool = True,
+) -> List[models.QuizQuestion]:
+    stmt = (
         select(models.QuizQuestion)
         .options(selectinload(models.QuizQuestion.options))
         .where(models.QuizQuestion.quiz_id == quiz_id)
+        .order_by(models.QuizQuestion.order, models.QuizQuestion.id)
+    )
+    if active_only:
+        stmt = stmt.where(_active_quiz_question_clause())
+    res = await db.execute(stmt)
+    return list(res.scalars().all())
+
+
+async def _load_questions_by_ids(question_ids: List[int], db: AsyncSession) -> List[models.QuizQuestion]:
+    ids = [qid for qid in question_ids if qid]
+    if not ids:
+        return []
+    res = await db.execute(
+        select(models.QuizQuestion)
+        .options(selectinload(models.QuizQuestion.options))
+        .where(models.QuizQuestion.id.in_(ids))
         .order_by(models.QuizQuestion.order, models.QuizQuestion.id)
     )
     return list(res.scalars().all())
@@ -3543,7 +3617,9 @@ async def _serialize_bank_quiz(
         questions_payload = [_serialize_quiz_question(q, include_correct=include_correct) for q in questions]
     else:
         count_res = await db.execute(
-            select(func.count()).select_from(models.QuizQuestion).where(models.QuizQuestion.quiz_id == quiz.id)
+            select(func.count())
+            .select_from(models.QuizQuestion)
+            .where(models.QuizQuestion.quiz_id == quiz.id, _active_quiz_question_clause())
         )
         q_count = int(count_res.scalar() or 0)
     max_attempts = getattr(quiz, "max_attempts", None)
@@ -3639,26 +3715,15 @@ def _normalize_question_options(qtype: str, q_in: QuizQuestionInput, qi: int) ->
     return options_in
 
 
-async def _replace_questions_for_owner(
+async def _insert_questions_for_owner(
     db: AsyncSession,
     questions_in: List[QuizQuestionInput],
     *,
     content_item_id: Optional[int] = None,
     quiz_id: Optional[int] = None,
+    start_order: int = 0,
+    force_order: bool = False,
 ):
-    if content_item_id is not None:
-        existing_qs = await _load_quiz_questions(content_item_id, db)
-    elif quiz_id is not None:
-        existing_qs = await _load_bank_quiz_questions(quiz_id, db)
-    else:
-        raise ValueError("content_item_id or quiz_id required")
-
-    existing_q_ids = [q.id for q in existing_qs]
-    if existing_q_ids:
-        await db.execute(delete(models.QuizOption).where(models.QuizOption.question_id.in_(existing_q_ids)))
-        await db.execute(delete(models.QuizQuestion).where(models.QuizQuestion.id.in_(existing_q_ids)))
-        await db.flush()
-
     for qi, q_in in enumerate(questions_in or []):
         qtype = (q_in.question_type or "single").strip().lower()
         if qtype not in VALID_QUIZ_TYPES:
@@ -3675,11 +3740,12 @@ async def _replace_questions_for_owner(
             quiz_id=quiz_id,
             prompt=prompt,
             question_type=qtype,
-            order=q_in.order if q_in.order is not None else qi,
+            order=start_order + qi if force_order or q_in.order is None else q_in.order,
             points=max(1, int(q_in.points or 1)),
             explanation=expl,
             justification=just,
             justification_link=jlink,
+            is_active=True,
         )
         db.add(q)
         await db.flush()
@@ -3697,6 +3763,71 @@ async def _replace_questions_for_owner(
                     match_key=o_in.get("match_key"),
                 )
             )
+
+
+async def _retire_active_questions(
+    db: AsyncSession,
+    *,
+    content_item_id: Optional[int] = None,
+    quiz_id: Optional[int] = None,
+):
+    # Keep old question rows so saved answers still point at a real question.
+    stmt = update(models.QuizQuestion).where(_active_quiz_question_clause()).values(is_active=False)
+    if content_item_id is not None:
+        stmt = stmt.where(models.QuizQuestion.content_item_id == content_item_id)
+    elif quiz_id is not None:
+        stmt = stmt.where(models.QuizQuestion.quiz_id == quiz_id)
+    else:
+        raise ValueError("content_item_id or quiz_id required")
+    await db.execute(stmt)
+    await db.flush()
+
+
+async def _replace_questions_for_owner(
+    db: AsyncSession,
+    questions_in: List[QuizQuestionInput],
+    *,
+    content_item_id: Optional[int] = None,
+    quiz_id: Optional[int] = None,
+    quiz: Optional[models.Quiz] = None,
+):
+    if content_item_id is not None:
+        existing_qs = await _load_quiz_questions(content_item_id, db)
+    elif quiz_id is not None:
+        existing_qs = await _load_bank_quiz_questions(quiz_id, db)
+    else:
+        raise ValueError("content_item_id or quiz_id required")
+
+    if existing_qs:
+        await _retire_active_questions(db, content_item_id=content_item_id, quiz_id=quiz_id)
+        if quiz is not None:
+            quiz.question_version = _quiz_question_version(quiz) + 1
+
+    await _insert_questions_for_owner(
+        db,
+        questions_in,
+        content_item_id=content_item_id,
+        quiz_id=quiz_id,
+    )
+
+
+async def _append_questions_for_quiz(
+    db: AsyncSession,
+    quiz: models.Quiz,
+    questions_in: List[QuizQuestionInput],
+):
+    existing_qs = await _load_bank_quiz_questions(quiz.id, db)
+    start_order = 0
+    if existing_qs:
+        start_order = max((q.order or 0) for q in existing_qs) + 1
+        quiz.question_version = _quiz_question_version(quiz) + 1
+    await _insert_questions_for_owner(
+        db,
+        questions_in,
+        quiz_id=quiz.id,
+        start_order=start_order,
+        force_order=True,
+    )
 
 
 @app.get("/api/v1/content/{item_id}/quiz")
@@ -3843,6 +3974,7 @@ async def submit_quiz(
         score=0,
         max_score=0,
         percent=0,
+        question_version=1,
         started_at=datetime.utcnow(),
         submitted_at=datetime.utcnow(),
     )
@@ -4043,16 +4175,19 @@ async def get_quiz_attempt_detail(
         quiz_title = quiz.title
         if not is_owner and not _is_staff(current_user):
             raise HTTPException(status_code=403, detail="Not authorized")
-        questions = await _load_bank_quiz_questions(quiz.id, db)
     elif attempt.content_item_id:
         item, _module, course = await _get_quiz_item_with_course(attempt.content_item_id, db)
         quiz_title = item.title
         is_staff = _can_manage_course(current_user, course)
         if not is_owner and not is_staff:
             raise HTTPException(status_code=403, detail="Not authorized")
-        questions = await _load_quiz_questions(item.id, db)
     else:
         raise HTTPException(status_code=400, detail="Attempt is not linked to a quiz")
+
+    questions = await _load_questions_by_ids(
+        [ans.question_id for ans in (attempt.answers or [])],
+        db,
+    )
 
     answer_rows = _build_attempt_answer_rows(questions, attempt)
 
@@ -4067,6 +4202,7 @@ async def get_quiz_attempt_detail(
         "score": attempt.score,
         "max_score": attempt.max_score,
         "percent": attempt.percent,
+        "question_version": _attempt_question_version(attempt),
         "submitted_at": attempt.submitted_at.isoformat() if attempt.submitted_at else None,
         "student": {
             "id": student.id if student else None,
@@ -4410,7 +4546,7 @@ async def delete_bank_quiz(
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     if not _can_manage_bank_quiz(current_user, quiz):
         raise HTTPException(status_code=403, detail="Not authorized")
-    questions = await _load_bank_quiz_questions(quiz_id, db)
+    questions = await _load_bank_quiz_questions(quiz_id, db, active_only=False)
     q_ids = [q.id for q in questions]
     attempt_res = await db.execute(select(models.QuizAttempt.id).where(models.QuizAttempt.quiz_id == quiz_id))
     attempt_ids = list(attempt_res.scalars().all())
@@ -4442,7 +4578,7 @@ async def put_bank_quiz_questions(
         quiz.duration = body.duration
     if body.pass_percent is not None:
         quiz.pass_percent = max(0, min(100, int(body.pass_percent)))
-    await _replace_questions_for_owner(db, body.questions or [], quiz_id=quiz.id)
+    await _replace_questions_for_owner(db, body.questions or [], quiz_id=quiz.id, quiz=quiz)
     await db.commit()
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     return await _serialize_bank_quiz(quiz, db, include_questions=True)
@@ -4604,19 +4740,39 @@ def _parse_quiz_excel_to_questions(contents: bytes, filename: str) -> List[QuizQ
 @app.post("/api/v1/quizzes/{quiz_id}/import-excel")
 async def import_bank_quiz_excel(
     quiz_id: int,
+    request: Request,
     file: UploadFile = File(...),
+    mode: str = Form("replace"),
     db: AsyncSession = Depends(get_db),
     current_user: models.User = Depends(require_instructor_or_admin),
 ):
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     if not _can_manage_bank_quiz(current_user, quiz):
         raise HTTPException(status_code=403, detail="Not authorized")
-    contents = await file.read()
-    questions = _parse_quiz_excel_to_questions(contents, file.filename or "quiz.xlsx")
-    await _replace_questions_for_owner(db, questions, quiz_id=quiz.id)
-    await db.commit()
-    quiz = await _get_bank_quiz_or_404(quiz_id, db)
-    return await _serialize_bank_quiz(quiz, db, include_questions=True)
+    mode_norm = (mode or "replace").strip().lower()
+    if mode_norm not in ("replace", "append"):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose remove old questions and upload, or add these questions to the existing ones.",
+        )
+    try:
+        contents = await file.read()
+        questions = _parse_quiz_excel_to_questions(contents, file.filename or "quiz.xlsx")
+        existing = await _load_bank_quiz_questions(quiz.id, db)
+        if existing and mode_norm == "append":
+            await _append_questions_for_quiz(db, quiz, questions)
+        else:
+            await _replace_questions_for_owner(db, questions, quiz_id=quiz.id, quiz=quiz)
+        await db.commit()
+        quiz = await _get_bank_quiz_or_404(quiz_id, db)
+        return await _serialize_bank_quiz(quiz, db, include_questions=True)
+    except HTTPException:
+        await db.rollback()
+        raise
+    except Exception as e:
+        await db.rollback()
+        logger.exception("Quiz import failed for quiz %s: %s", quiz_id, e)
+        return _cors_json(500, {"detail": f"Quiz import failed: {e}"}, request)
 
 
 @app.get("/api/v1/courses/{course_id}/assigned-quizzes")
@@ -4670,11 +4826,14 @@ async def _bank_quiz_attempt_stats(quiz: models.Quiz, user_id: int, db: AsyncSes
         .order_by(models.QuizAttempt.submitted_at.desc(), models.QuizAttempt.id.desc())
     )
     attempts = list(res.scalars().all())
+    current_version = _quiz_question_version(quiz)
+    current_attempts = [a for a in attempts if _attempt_question_version(a) == current_version]
     best = max((a.percent or 0 for a in attempts), default=None)
     pass_pct = quiz.pass_percent if quiz.pass_percent is not None else 70
     max_attempts = getattr(quiz, "max_attempts", None)
     max_attempts = int(max_attempts) if max_attempts and int(max_attempts) > 0 else None
-    attempt_count = len(attempts)
+    # Limit applies to the current question set so a later version can be taken separately.
+    attempt_count = len(current_attempts)
     remaining = None if max_attempts is None else max(0, max_attempts - attempt_count)
     return {
         "pass_percent": pass_pct,
@@ -4684,6 +4843,7 @@ async def _bank_quiz_attempt_stats(quiz: models.Quiz, user_id: int, db: AsyncSes
         "max_attempts": max_attempts,
         "attempts_remaining": remaining,
         "can_attempt": remaining is None or remaining > 0,
+        "question_version": current_version,
         "attempts": attempts,
     }
 
@@ -4735,6 +4895,7 @@ async def my_bank_quiz_attempts(
                 "score": a.score,
                 "max_score": a.max_score,
                 "percent": a.percent,
+                "question_version": _attempt_question_version(a),
                 "submitted_at": a.submitted_at.isoformat() if a.submitted_at else None,
             }
             for a in attempts
@@ -4774,6 +4935,7 @@ async def submit_bank_quiz(
         score=0,
         max_score=0,
         percent=0,
+        question_version=_quiz_question_version(quiz),
         started_at=datetime.utcnow(),
         submitted_at=datetime.utcnow(),
     )
@@ -4889,6 +5051,7 @@ async def bank_quiz_responses(
             "score": attempt.score,
             "max_score": attempt.max_score,
             "percent": attempt.percent,
+            "question_version": _attempt_question_version(attempt),
             "submitted_at": attempt.submitted_at.isoformat() if attempt.submitted_at else None,
             "student_id": user.id,
             "student_name": user.full_name,
