@@ -259,7 +259,7 @@ const Dashboard = () => {
             </div>
           </div>
           <div className="h-10 w-full">
-            <ResponsiveContainer>
+            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
               <AreaChart data={sparkData}>
                 <Area type="monotone" dataKey="val" stroke="#94a3b8" fill="#e2e8f0" strokeWidth={2} />
               </AreaChart>
@@ -287,7 +287,7 @@ const Dashboard = () => {
       {/* Main Chart */}
       <div style={{ background: theme.cardBg, borderColor: theme.border }} className="p-6 rounded-2xl border h-[350px]">
         <h3 className="text-base font-bold text-slate-800 mb-5">Student Activity</h3>
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <LineChart data={activityData}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="oklch(30% 0.05 280 / 0.4)" />
             <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: "oklch(70% 0.03 260)", fontSize: 12 }} dy={10} />

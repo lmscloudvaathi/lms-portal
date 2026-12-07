@@ -3732,6 +3732,7 @@ async def _insert_questions_for_owner(
     start_order: int = 0,
     force_order: bool = False,
 ):
+    prepared = []
     for qi, q_in in enumerate(questions_in or []):
         qtype = (q_in.question_type or "single").strip().lower()
         if qtype not in VALID_QUIZ_TYPES:
@@ -3756,7 +3757,15 @@ async def _insert_questions_for_owner(
             is_active=True,
         )
         db.add(q)
-        await db.flush()
+        prepared.append((q, options_in, qi))
+
+    if not prepared:
+        return
+
+    # One flush assigns every question id. Flushing per question made large
+    # production imports exceed Cloudflare's ~100s limit and return 524 with no CORS.
+    await db.flush()
+    for q, options_in, qi in prepared:
         for oi, o_in in enumerate(options_in):
             label = o_in["label"]
             if not label:
