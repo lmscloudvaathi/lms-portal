@@ -282,6 +282,75 @@ const QuizToast = ({
   );
 };
 
+const QuizUploadOverlay = ({
+  uploading,
+  success,
+  questionCount,
+  onCloseSuccess,
+}: {
+  uploading: boolean;
+  success: boolean;
+  questionCount: number;
+  onCloseSuccess: () => void;
+}) => {
+  useEffect(() => {
+    if (!uploading && !success) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!uploading) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      document.body.style.overflow = previous;
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [uploading, success]);
+
+  if (!uploading && !success) return null;
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/55 px-4 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-live="polite"
+    >
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-2xl">
+        {uploading ? (
+          <>
+            <Loader2 className="mx-auto h-12 w-12 animate-spin text-[#005EB8]" />
+            <h2 className="mt-4 text-xl font-extrabold text-slate-800">Uploading quiz…</h2>
+            <p className="mt-2 text-sm text-slate-600">
+              Please wait until the upload finishes. Large quizzes can take a few minutes.
+            </p>
+          </>
+        ) : (
+          <>
+            <CheckCircle className="mx-auto h-12 w-12 text-[#87C232]" />
+            <h2 className="mt-4 text-xl font-extrabold text-slate-800">Uploaded successfully</h2>
+            <p className="mt-2 text-sm text-slate-600">
+              {questionCount > 0
+                ? `${questionCount} question${questionCount === 1 ? "" : "s"} imported. Review, then publish.`
+                : "Quiz questions imported. Review, then publish."}
+            </p>
+            <button
+              type="button"
+              onClick={onCloseSuccess}
+              className="mt-6 rounded-xl bg-[#005EB8] px-5 py-2.5 text-sm font-bold text-white"
+            >
+              OK
+            </button>
+          </>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+};
+
 const CreateQuiz = () => {
   const [view, setView] = useState<ViewMode>("list");
   const [quizzes, setQuizzes] = useState<BankQuiz[]>([]);
@@ -289,6 +358,8 @@ const CreateQuiz = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadSuccess, setUploadSuccess] = useState(false);
+  const [uploadedCount, setUploadedCount] = useState(0);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -602,6 +673,8 @@ const CreateQuiz = () => {
       triggerToast("Open a created quiz first, then upload the template.", "error");
       return;
     }
+    setUploadSuccess(false);
+    setUploadedCount(0);
     setUploading(true);
     setSaving(true);
     try {
@@ -610,6 +683,7 @@ const CreateQuiz = () => {
       // Do not set Content-Type manually — browser/axios must add the multipart boundary.
       const res = await axios.post(`${API_BASE_URL}/quizzes/${editingId}/import-excel`, form, {
         headers: authHeaders(),
+        timeout: 10 * 60 * 1000,
       });
       const q: BankQuiz = res.data;
       if (q.questions?.length) {
@@ -630,7 +704,10 @@ const CreateQuiz = () => {
           }))
         );
       }
-      triggerToast(`Uploaded ${q.question_count} question(s). Review, then publish.`, "success");
+      const count = Number(q.question_count || q.questions?.length || 0);
+      setUploadedCount(count);
+      setUploadSuccess(true);
+      triggerToast("Uploaded successfully.", "success");
       await loadList();
     } catch (e: any) {
       const detail = e?.response?.data?.detail;
@@ -818,13 +895,6 @@ const CreateQuiz = () => {
         </div>
 
         <div className="relative rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          {uploading && (
-            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-2xl bg-white/85 backdrop-blur-[1px]">
-              <Loader2 className="h-8 w-8 animate-spin text-[#005EB8]" />
-              <p className="text-sm font-semibold text-slate-700">Uploading template…</p>
-              <p className="text-xs text-slate-500">Parsing questions, please wait</p>
-            </div>
-          )}
           <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 className="flex items-center gap-2 text-lg font-bold text-slate-800">
@@ -1121,6 +1191,12 @@ const CreateQuiz = () => {
           </div>
         </div>
         <QuizToast show={toast.show} type={toast.type} message={toast.message} />
+        <QuizUploadOverlay
+          uploading={uploading}
+          success={uploadSuccess}
+          questionCount={uploadedCount}
+          onCloseSuccess={() => setUploadSuccess(false)}
+        />
       </div>
     );
   }
@@ -1229,6 +1305,12 @@ const CreateQuiz = () => {
         </div>
       )}
       <QuizToast show={toast.show} type={toast.type} message={toast.message} />
+      <QuizUploadOverlay
+        uploading={uploading}
+        success={uploadSuccess}
+        questionCount={uploadedCount}
+        onCloseSuccess={() => setUploadSuccess(false)}
+      />
     </div>
   );
 };
