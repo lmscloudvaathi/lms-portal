@@ -3723,6 +3723,13 @@ def _normalize_question_options(qtype: str, q_in: QuizQuestionInput, qi: int) ->
     return options_in
 
 
+async def _bulk_insert_rows(db: AsyncSession, model, rows: List[dict], chunk_size: int = 80):
+    for i in range(0, len(rows), chunk_size):
+        chunk = rows[i:i + chunk_size]
+        if chunk:
+            await db.execute(insert(model).values(chunk))
+
+
 async def _insert_questions_for_owner(
     db: AsyncSession,
     questions_in: List[QuizQuestionInput],
@@ -3765,15 +3772,18 @@ async def _insert_questions_for_owner(
     if not prepared:
         return
 
-    # Bulk insert keeps large production imports under Cloudflare's proxy timeout.
-    await db.execute(insert(models.QuizQuestion), question_rows)
+    # Multi-row INSERT keeps TiDB round trips low. executemany was still ~1s per
+    # question on production and Cloudflare then returned 524 with no CORS header.
+    await _bulk_insert_rows(db, models.QuizQuestion, question_rows)
     await db.flush()
 
+    id_stmt = select(models.QuizQuestion.id, models.QuizQuestion.order).where(_active_quiz_question_clause())
     if quiz_id is not None:
-        loaded = await _load_bank_quiz_questions(quiz_id, db)
+        id_stmt = id_stmt.where(models.QuizQuestion.quiz_id == quiz_id)
     else:
-        loaded = await _load_quiz_questions(content_item_id, db)
-    loaded = sorted(loaded, key=lambda q: ((q.order or 0), q.id))
+        id_stmt = id_stmt.where(models.QuizQuestion.content_item_id == content_item_id)
+    id_stmt = id_stmt.order_by(models.QuizQuestion.order, models.QuizQuestion.id)
+    loaded = list((await db.execute(id_stmt)).all())
     new_questions = loaded[-len(prepared):]
     if len(new_questions) != len(prepared):
         raise HTTPException(status_code=500, detail="Quiz import could not save the uploaded questions")
@@ -3790,7 +3800,7 @@ async def _insert_questions_for_owner(
                 "match_key": o_in.get("match_key"),
             })
     if option_rows:
-        await db.execute(insert(models.QuizOption), option_rows)
+        await _bulk_insert_rows(db, models.QuizOption, option_rows)
 
 
 async def _retire_active_questions(
