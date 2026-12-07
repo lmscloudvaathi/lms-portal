@@ -378,6 +378,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    # Starlette's default 500 skips CORSMiddleware, which browsers report as a CORS failure.
+    logger.exception("Unhandled error on %s: %s", request.url.path, exc)
+    return _cors_json(500, {"detail": "Internal Server Error"}, request)
+
+
 app.include_router(signup_auth_router, prefix="/api/v1")
 app.include_router(google_student_router, prefix="/api/v1")
 
