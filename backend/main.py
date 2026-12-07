@@ -3577,6 +3577,53 @@ async def _load_bank_quiz_questions(
     return list(res.scalars().all())
 
 
+def _quiz_question_owner_clause(*, content_item_id: Optional[int] = None, quiz_id: Optional[int] = None):
+    if content_item_id is not None:
+        return models.QuizQuestion.content_item_id == content_item_id
+    if quiz_id is not None:
+        return models.QuizQuestion.quiz_id == quiz_id
+    raise ValueError("content_item_id or quiz_id required")
+
+
+async def _count_active_questions_for_owner(
+    db: AsyncSession,
+    *,
+    content_item_id: Optional[int] = None,
+    quiz_id: Optional[int] = None,
+) -> int:
+    stmt = (
+        select(func.count())
+        .select_from(models.QuizQuestion)
+        .where(_quiz_question_owner_clause(content_item_id=content_item_id, quiz_id=quiz_id), _active_quiz_question_clause())
+    )
+    return int((await db.execute(stmt)).scalar() or 0)
+
+
+async def _max_active_question_order_for_owner(
+    db: AsyncSession,
+    *,
+    quiz_id: int,
+) -> int:
+    stmt = select(func.max(models.QuizQuestion.order)).where(
+        models.QuizQuestion.quiz_id == quiz_id,
+        _active_quiz_question_clause(),
+    )
+    value = (await db.execute(stmt)).scalar()
+    return int(value) if value is not None else 0
+
+
+async def _max_question_id_for_owner(
+    db: AsyncSession,
+    *,
+    content_item_id: Optional[int] = None,
+    quiz_id: Optional[int] = None,
+) -> int:
+    stmt = select(func.max(models.QuizQuestion.id)).where(
+        _quiz_question_owner_clause(content_item_id=content_item_id, quiz_id=quiz_id)
+    )
+    return int((await db.execute(stmt)).scalar() or 0)
+
+
 async def _load_questions_by_ids(question_ids: List[int], db: AsyncSession) -> List[models.QuizQuestion]:
     ids = [qid for qid in question_ids if qid]
     if not ids:
@@ -3723,7 +3770,7 @@ def _normalize_question_options(qtype: str, q_in: QuizQuestionInput, qi: int) ->
     return options_in
 
 
-async def _bulk_insert_rows(db: AsyncSession, model, rows: List[dict], chunk_size: int = 80):
+async def _bulk_insert_rows(db: AsyncSession, model, rows: List[dict], chunk_size: int = 250):
     for i in range(0, len(rows), chunk_size):
         chunk = rows[i:i + chunk_size]
         if chunk:
@@ -3774,17 +3821,21 @@ async def _insert_questions_for_owner(
 
     # Multi-row INSERT keeps TiDB round trips low. executemany was still ~1s per
     # question on production and Cloudflare then returned 524 with no CORS header.
+    max_id_before = await _max_question_id_for_owner(
+        db, content_item_id=content_item_id, quiz_id=quiz_id
+    )
     await _bulk_insert_rows(db, models.QuizQuestion, question_rows)
     await db.flush()
 
-    id_stmt = select(models.QuizQuestion.id, models.QuizQuestion.order).where(_active_quiz_question_clause())
-    if quiz_id is not None:
-        id_stmt = id_stmt.where(models.QuizQuestion.quiz_id == quiz_id)
-    else:
-        id_stmt = id_stmt.where(models.QuizQuestion.content_item_id == content_item_id)
-    id_stmt = id_stmt.order_by(models.QuizQuestion.order, models.QuizQuestion.id)
-    loaded = list((await db.execute(id_stmt)).all())
-    new_questions = loaded[-len(prepared):]
+    id_stmt = (
+        select(models.QuizQuestion.id, models.QuizQuestion.order)
+        .where(
+            _quiz_question_owner_clause(content_item_id=content_item_id, quiz_id=quiz_id),
+            models.QuizQuestion.id > max_id_before,
+        )
+        .order_by(models.QuizQuestion.id)
+    )
+    new_questions = list((await db.execute(id_stmt)).all())
     if len(new_questions) != len(prepared):
         raise HTTPException(status_code=500, detail="Quiz import could not save the uploaded questions")
 
@@ -3829,14 +3880,11 @@ async def _replace_questions_for_owner(
     quiz_id: Optional[int] = None,
     quiz: Optional[models.Quiz] = None,
 ):
-    if content_item_id is not None:
-        existing_qs = await _load_quiz_questions(content_item_id, db)
-    elif quiz_id is not None:
-        existing_qs = await _load_bank_quiz_questions(quiz_id, db)
-    else:
-        raise ValueError("content_item_id or quiz_id required")
+    existing_count = await _count_active_questions_for_owner(
+        db, content_item_id=content_item_id, quiz_id=quiz_id
+    )
 
-    if existing_qs:
+    if existing_count:
         await _retire_active_questions(db, content_item_id=content_item_id, quiz_id=quiz_id)
         if quiz is not None:
             quiz.question_version = _quiz_question_version(quiz) + 1
@@ -3854,10 +3902,10 @@ async def _append_questions_for_quiz(
     quiz: models.Quiz,
     questions_in: List[QuizQuestionInput],
 ):
-    existing_qs = await _load_bank_quiz_questions(quiz.id, db)
+    existing_count = await _count_active_questions_for_owner(db, quiz_id=quiz.id)
     start_order = 0
-    if existing_qs:
-        start_order = max((q.order or 0) for q in existing_qs) + 1
+    if existing_count:
+        start_order = await _max_active_question_order_for_owner(db, quiz_id=quiz.id) + 1
         quiz.question_version = _quiz_question_version(quiz) + 1
     await _insert_questions_for_owner(
         db,
@@ -4796,8 +4844,8 @@ async def import_bank_quiz_excel(
     try:
         contents = await file.read()
         questions = _parse_quiz_excel_to_questions(contents, file.filename or "quiz.xlsx")
-        existing = await _load_bank_quiz_questions(quiz.id, db)
-        if existing and mode_norm == "append":
+        existing_count = await _count_active_questions_for_owner(db, quiz_id=quiz.id)
+        if existing_count and mode_norm == "append":
             await _append_questions_for_quiz(db, quiz, questions)
         else:
             await _replace_questions_for_owner(db, questions, quiz_id=quiz.id, quiz=quiz)
