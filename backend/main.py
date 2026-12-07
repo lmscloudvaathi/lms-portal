@@ -3,7 +3,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload 
-from sqlalchemy import delete, func, or_, update
+from sqlalchemy import delete, func, insert, or_, update
 from pydantic import BaseModel
 from jose import JWTError, jwt
 from datetime import datetime, timedelta
@@ -3733,6 +3733,7 @@ async def _insert_questions_for_owner(
     force_order: bool = False,
 ):
     prepared = []
+    question_rows = []
     for qi, q_in in enumerate(questions_in or []):
         qtype = (q_in.question_type or "single").strip().lower()
         if qtype not in VALID_QUIZ_TYPES:
@@ -3741,45 +3742,55 @@ async def _insert_questions_for_owner(
         if not prompt:
             raise HTTPException(status_code=400, detail=f"Question {qi + 1} is missing a prompt")
         options_in = _normalize_question_options(qtype, q_in, qi)
+        for o_in in options_in:
+            if not o_in["label"]:
+                raise HTTPException(status_code=400, detail=f"Question {qi + 1} has an empty option")
         expl = (q_in.explanation or "").strip() or None
         just = (q_in.justification or "").strip() or None
         jlink = (q_in.justification_link or "").strip() or None
-        q = models.QuizQuestion(
-            content_item_id=content_item_id,
-            quiz_id=quiz_id,
-            prompt=prompt,
-            question_type=qtype,
-            order=start_order + qi if force_order or q_in.order is None else q_in.order,
-            points=max(1, int(q_in.points or 1)),
-            explanation=expl,
-            justification=just,
-            justification_link=jlink,
-            is_active=True,
-        )
-        db.add(q)
-        prepared.append((q, options_in, qi))
+        question_rows.append({
+            "content_item_id": content_item_id,
+            "quiz_id": quiz_id,
+            "prompt": prompt,
+            "question_type": qtype,
+            "order": start_order + qi if force_order or q_in.order is None else q_in.order,
+            "points": max(1, int(q_in.points or 1)),
+            "explanation": expl,
+            "justification": just,
+            "justification_link": jlink,
+            "is_active": True,
+        })
+        prepared.append(options_in)
 
     if not prepared:
         return
 
-    # One flush assigns every question id. Flushing per question made large
-    # production imports exceed Cloudflare's ~100s limit and return 524 with no CORS.
+    # Bulk insert keeps large production imports under Cloudflare's proxy timeout.
+    await db.execute(insert(models.QuizQuestion), question_rows)
     await db.flush()
-    for q, options_in, qi in prepared:
+
+    if quiz_id is not None:
+        loaded = await _load_bank_quiz_questions(quiz_id, db)
+    else:
+        loaded = await _load_quiz_questions(content_item_id, db)
+    loaded = sorted(loaded, key=lambda q: ((q.order or 0), q.id))
+    new_questions = loaded[-len(prepared):]
+    if len(new_questions) != len(prepared):
+        raise HTTPException(status_code=500, detail="Quiz import could not save the uploaded questions")
+
+    option_rows = []
+    for q, options_in in zip(new_questions, prepared):
         for oi, o_in in enumerate(options_in):
-            label = o_in["label"]
-            if not label:
-                raise HTTPException(status_code=400, detail=f"Question {qi + 1} has an empty option")
-            db.add(
-                models.QuizOption(
-                    question_id=q.id,
-                    label=label,
-                    is_correct=bool(o_in["is_correct"]),
-                    order=int(o_in["order"]) if o_in["order"] is not None else oi,
-                    match_side=o_in.get("match_side"),
-                    match_key=o_in.get("match_key"),
-                )
-            )
+            option_rows.append({
+                "question_id": q.id,
+                "label": o_in["label"],
+                "is_correct": bool(o_in["is_correct"]),
+                "order": int(o_in["order"]) if o_in["order"] is not None else oi,
+                "match_side": o_in.get("match_side"),
+                "match_key": o_in.get("match_key"),
+            })
+    if option_rows:
+        await db.execute(insert(models.QuizOption), option_rows)
 
 
 async def _retire_active_questions(
