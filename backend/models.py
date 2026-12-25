@@ -75,6 +75,20 @@ class ContentItem(Base):
     quiz_attempts = relationship("QuizAttempt", back_populates="content_item", cascade="all, delete-orphan")
 
 
+class QuizModule(Base):
+    """Question bank module. Quizzes add these saved questions, then publish."""
+    __tablename__ = "quiz_modules"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    creator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    creator = relationship("User")
+    quizzes = relationship("Quiz", back_populates="module")
+    questions = relationship("QuizQuestion", back_populates="quiz_module")
+
+
 class Quiz(Base):
     """Standalone quiz bank entry (optional course assignments)."""
     __tablename__ = "quizzes"
@@ -91,11 +105,48 @@ class Quiz(Base):
     is_published = Column(Boolean, default=False)
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # 0 / null = free. Admin sets the amount when payment is enabled.
+    price = Column(Integer, nullable=True, default=0)
+    module_id = Column(Integer, ForeignKey("quiz_modules.id"), nullable=True, index=True)
+    # False = published quiz stays visible to all students (existing workflow)
+    restrict_to_assigned = Column(Boolean, nullable=True, default=False)
 
     creator = relationship("User")
+    module = relationship("QuizModule", back_populates="quizzes")
     questions = relationship("QuizQuestion", back_populates="quiz", cascade="all, delete-orphan")
     attempts = relationship("QuizAttempt", back_populates="quiz", cascade="all, delete-orphan")
     assignments = relationship("QuizCourseAssignment", back_populates="quiz", cascade="all, delete-orphan")
+    student_access = relationship("QuizStudentAccess", back_populates="quiz", cascade="all, delete-orphan")
+    module_selections = relationship("QuizModuleSelection", back_populates="quiz", cascade="all, delete-orphan")
+
+
+class QuizModuleSelection(Base):
+    """Modules whose saved questions were added into a quiz."""
+    __tablename__ = "quiz_module_selections"
+    id = Column(Integer, primary_key=True, index=True)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id"), nullable=False, index=True)
+    module_id = Column(Integer, ForeignKey("quiz_modules.id"), nullable=False, index=True)
+
+    quiz = relationship("Quiz", back_populates="module_selections")
+    module = relationship("QuizModule")
+    __table_args__ = (UniqueConstraint("quiz_id", "module_id", name="uq_quiz_module_selection"),)
+
+
+class QuizStudentAccess(Base):
+    """Admin assignment of a quiz to a student: free grant or payment required."""
+    __tablename__ = "quiz_student_access"
+    id = Column(Integer, primary_key=True, index=True)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    # granted = admin gave access without payment; payment_required = student must pay
+    access_type = Column(String(32), nullable=False, default="granted")
+    is_paid = Column(Boolean, nullable=True, default=False)
+    assigned_at = Column(DateTime, default=datetime.utcnow)
+    paid_at = Column(DateTime, nullable=True)
+
+    quiz = relationship("Quiz", back_populates="student_access")
+    student = relationship("User")
+    __table_args__ = (UniqueConstraint("quiz_id", "user_id", name="uq_quiz_student_access"),)
 
 
 class QuizCourseAssignment(Base):
@@ -112,9 +163,10 @@ class QuizCourseAssignment(Base):
 class QuizQuestion(Base):
     __tablename__ = "quiz_questions"
     id = Column(Integer, primary_key=True, index=True)
-    # Lesson quiz (module content) OR bank quiz — exactly one should be set for new rows
+    # Lesson quiz (module content), bank quiz, OR quiz-module question bank
     content_item_id = Column(Integer, ForeignKey("content_items.id"), nullable=True, index=True)
     quiz_id = Column(Integer, ForeignKey("quizzes.id"), nullable=True, index=True)
+    quiz_module_id = Column(Integer, ForeignKey("quiz_modules.id"), nullable=True, index=True)
     prompt = Column(Text, nullable=False)
     # single | true_false | multi | matching
     question_type = Column(String(32), nullable=False, default="single")
@@ -129,6 +181,7 @@ class QuizQuestion(Base):
 
     content_item = relationship("ContentItem", back_populates="quiz_questions")
     quiz = relationship("Quiz", back_populates="questions")
+    quiz_module = relationship("QuizModule", back_populates="questions")
     options = relationship("QuizOption", back_populates="question", cascade="all, delete-orphan")
 
 

@@ -855,24 +855,38 @@ const NativeQuizPlayer = ({ lessonId, quizId, lessonTitle, onBack, onCompleted }
           <p className="hidden text-xs text-slate-400 sm:block">
             {answeredCount}/{questions.length} answered
           </p>
-          {qIndex < questions.length - 1 ? (
-            <button
-              type="button"
-              onClick={() => setQIndex((i) => Math.min(questions.length - 1, i + 1))}
-              className="inline-flex items-center gap-1 rounded-xl bg-[#005EB8] px-5 py-2.5 text-sm font-semibold text-white"
-            >
-              Next <ChevronRight size={16} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void submitQuiz()}
-              className="rounded-xl bg-[#005EB8] px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
-            >
-              {submitting ? "Submitting…" : "Submit"}
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {mode === "bank" && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  if (window.confirm("End this quiz and show your results?")) void submitQuiz();
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 disabled:opacity-60"
+              >
+                End Quiz
+              </button>
+            )}
+            {qIndex < questions.length - 1 ? (
+              <button
+                type="button"
+                onClick={() => setQIndex((i) => Math.min(questions.length - 1, i + 1))}
+                className="inline-flex items-center gap-1 rounded-xl bg-[#005EB8] px-5 py-2.5 text-sm font-semibold text-white"
+              >
+                Next <ChevronRight size={16} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void submitQuiz()}
+                className="rounded-xl bg-[#005EB8] px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-60"
+              >
+                {submitting ? "Submitting…" : "Submit"}
+              </button>
+            )}
+          </div>
         </div>
         {error && <p className="bg-red-50 px-4 py-2 text-center text-sm text-red-600">{error}</p>}
       </div>

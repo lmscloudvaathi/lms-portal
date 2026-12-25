@@ -33,6 +33,7 @@ import {
   isRazorpayKeyConfigured,
   openRazorpayPayLink,
 } from "./utils/razorpayConfig";
+import { payToUnlockQuiz, quizPaymentErrorMessage } from "./utils/quizPayment";
 import CouponApply, { type AppliedCoupon } from "./components/CouponApply";
 import { loadJetBrainsMonoFont } from "./utils/loadFonts";
 
@@ -333,6 +334,10 @@ const StudentDashboard = () => {
         can_attempt?: boolean;
         best_percent?: number | null;
         passed?: boolean;
+        price?: number;
+        module_title?: string | null;
+        has_access?: boolean;
+        payment_required?: boolean;
     }>>([]);
     const [loading, setLoading] = useState(true);
     const [progressMap, setProgressMap] = useState<{ [key: number]: { percent: number, completed: number, total: number } }>({});
@@ -494,6 +499,28 @@ const StudentDashboard = () => {
             if (err.response?.status === 401) { clearSession(); navigate("/"); }
         } finally {
             setLoading(false);
+        }
+    };
+
+    const payForQuiz = async (quiz: { id: number; title: string; price?: number }) => {
+        setProcessing(true);
+        try {
+            const session = getValidSession();
+            const result = await payToUnlockQuiz({
+                quizId: quiz.id,
+                title: quiz.title,
+                studentName: studentProfile?.name || "Student",
+                studentEmail: session?.email || studentProfile?.email || "",
+            });
+            triggerToast(
+                result === "paid" ? "Payment successful. Quiz unlocked." : "Quiz unlocked.",
+                "success"
+            );
+            await fetchData();
+        } catch (err: any) {
+            triggerToast(quizPaymentErrorMessage(err, "Could not start quiz payment."), "error");
+        } finally {
+            setProcessing(false);
         }
     };
 
@@ -1577,13 +1604,26 @@ const StudentDashboard = () => {
                                                     {quiz.description || "Standalone quiz"}
                                                 </p>
                                                 <p className="mb-4 mt-3 text-xs font-semibold text-slate-400">
+                                                    {quiz.module_title ? `${quiz.module_title} · ` : ""}
                                                     {quiz.question_count} question{quiz.question_count === 1 ? "" : "s"} · Pass {quiz.pass_percent}%
                                                     {quiz.best_percent != null ? ` · Best ${quiz.best_percent}%` : ""}
+                                                    {" · "}
+                                                    {Number(quiz.price || 0) > 0 ? `₹${quiz.price}` : "Free"}
                                                     {" · "}
                                                     {quiz.max_attempts == null
                                                         ? "Unlimited attempts"
                                                         : `${quiz.attempts_remaining ?? Math.max(0, (quiz.max_attempts || 0) - (quiz.attempt_count || 0))} / ${quiz.max_attempts} left`}
                                                 </p>
+                                                {quiz.payment_required && quiz.has_access === false ? (
+                                                    <button
+                                                        type="button"
+                                                        disabled={processing}
+                                                        onClick={() => void payForQuiz(quiz)}
+                                                        className="w-full rounded-xl bg-[#87C232] py-2.5 text-sm font-bold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                                                    >
+                                                        Pay ₹{quiz.price} to unlock
+                                                    </button>
+                                                ) : (
                                                 <button
                                                     type="button"
                                                     disabled={quiz.can_attempt === false}
@@ -1596,6 +1636,7 @@ const StudentDashboard = () => {
                                                           ? "Retake quiz"
                                                           : "Start quiz"}
                                                 </button>
+                                                )}
                                             </div>
                                         </div>
                                     ))}

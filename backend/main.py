@@ -211,6 +211,10 @@ async def _ensure_quiz_columns(conn):
             "ALTER TABLE quiz_questions ADD COLUMN is_active INTEGER DEFAULT 1",
             "ALTER TABLE quizzes ADD COLUMN question_version INTEGER DEFAULT 1",
             "ALTER TABLE quiz_attempts ADD COLUMN question_version INTEGER DEFAULT 1",
+            "ALTER TABLE quizzes ADD COLUMN price INTEGER DEFAULT 0",
+            "ALTER TABLE quizzes ADD COLUMN module_id INTEGER",
+            "ALTER TABLE quizzes ADD COLUMN restrict_to_assigned INTEGER DEFAULT 0",
+            "ALTER TABLE quiz_questions ADD COLUMN quiz_module_id INTEGER",
         )
         for stmt in extra:
             try:
@@ -239,6 +243,10 @@ async def _ensure_quiz_columns(conn):
         "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS justification_link TEXT;",
         "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS is_active TINYINT(1) DEFAULT 1;",
         "ALTER TABLE quiz_attempts ADD COLUMN IF NOT EXISTS question_version INTEGER DEFAULT 1;",
+        "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;",
+        "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS module_id INTEGER;",
+        "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS restrict_to_assigned TINYINT(1) DEFAULT 0;",
+        "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS quiz_module_id INTEGER;",
         "ALTER TABLE quiz_questions MODIFY content_item_id INT NULL;",
         "ALTER TABLE quiz_attempts MODIFY content_item_id INT NULL;",
     )
@@ -255,6 +263,42 @@ async def _ensure_quiz_columns(conn):
         pass
 
 
+async def _migrate_quiz_module_question_banks():
+    """Copy questions from quizzes already placed in a module into that module bank."""
+    try:
+        async with AsyncSessionLocal() as db:
+            res = await db.execute(select(models.Quiz).where(models.Quiz.module_id.isnot(None)))
+            quizzes = list(res.scalars().all())
+            changed = False
+            for quiz in quizzes:
+                module_id = getattr(quiz, "module_id", None)
+                if not module_id:
+                    continue
+                module_count = await _count_active_questions_for_owner(db, quiz_module_id=int(module_id))
+                if module_count == 0:
+                    questions = await _load_bank_quiz_questions(quiz.id, db)
+                    if questions:
+                        await _insert_questions_for_owner(
+                            db,
+                            _questions_to_input(questions),
+                            quiz_module_id=int(module_id),
+                        )
+                        changed = True
+                sel = await db.execute(
+                    select(models.QuizModuleSelection.id).where(
+                        models.QuizModuleSelection.quiz_id == quiz.id,
+                        models.QuizModuleSelection.module_id == int(module_id),
+                    )
+                )
+                if not sel.scalars().first():
+                    db.add(models.QuizModuleSelection(quiz_id=quiz.id, module_id=int(module_id)))
+                    changed = True
+            if changed:
+                await db.commit()
+    except Exception as e:
+        logger.warning("Quiz module question bank migration skipped: %s", e)
+
+
 async def init_models():
     async with engine.begin() as conn:
         # 1. Create tables if they don't exist
@@ -263,32 +307,32 @@ async def init_models():
         await _ensure_quiz_columns(conn)
         if IS_SQLITE:
             print("Local SQLite database ready.")
-            return
-        
-        # 2. ✅ AUTO-MIGRATION: Update existing tables
-        print("Checking for database migrations...")
-        try:
-            # Existing migrations
-            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(32);"))
-            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;"))
-            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW();"))
-            await conn.execute(text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;"))
-            
-            # 🆕 FIX FOR YOUR ERROR: Add last_login column
-            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login TIMESTAMP;"))
-            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255);"))
-            await conn.execute(text("ALTER TABLE content_items ADD COLUMN IF NOT EXISTS resource_links TEXT;"))
-            await conn.execute(text("ALTER TABLE content_items ADD COLUMN IF NOT EXISTS pass_percent INTEGER DEFAULT 70;"))
-            await conn.execute(text("ALTER TABLE courses ADD COLUMN IF NOT EXISTS category VARCHAR(64);"))
-            await _ensure_certificate_columns(conn)
+        else:
+            # 2. ✅ AUTO-MIGRATION: Update existing tables
+            print("Checking for database migrations...")
             try:
-                await conn.execute(text("ALTER TABLE courses ALTER COLUMN image_url TYPE TEXT;"))
-            except Exception:
-                await conn.execute(text("ALTER TABLE courses MODIFY image_url TEXT;"))
-            
-            print("Database migrations applied successfully.")
-        except Exception as e:
-            print(f"Migration note: {e}")
+                # Existing migrations
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(32);"))
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;"))
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW();"))
+                await conn.execute(text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN DEFAULT FALSE;"))
+                
+                # 🆕 FIX FOR YOUR ERROR: Add last_login column
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login TIMESTAMP;"))
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255);"))
+                await conn.execute(text("ALTER TABLE content_items ADD COLUMN IF NOT EXISTS resource_links TEXT;"))
+                await conn.execute(text("ALTER TABLE content_items ADD COLUMN IF NOT EXISTS pass_percent INTEGER DEFAULT 70;"))
+                await conn.execute(text("ALTER TABLE courses ADD COLUMN IF NOT EXISTS category VARCHAR(64);"))
+                await _ensure_certificate_columns(conn)
+                try:
+                    await conn.execute(text("ALTER TABLE courses ALTER COLUMN image_url TYPE TEXT;"))
+                except Exception:
+                    await conn.execute(text("ALTER TABLE courses MODIFY image_url TEXT;"))
+                
+                print("Database migrations applied successfully.")
+            except Exception as e:
+                print(f"Migration note: {e}")
+    await _migrate_quiz_module_question_banks()
 
 
 async def _promote_super_admins():
@@ -517,6 +561,9 @@ class BankQuizCreate(BaseModel):
     max_attempts: Optional[int] = None
     is_published: bool = False
     course_ids: Optional[List[int]] = None
+    price: Optional[int] = 0
+    module_id: Optional[int] = None
+    restrict_to_assigned: bool = False
 
 
 class BankQuizUpdate(BaseModel):
@@ -527,10 +574,43 @@ class BankQuizUpdate(BaseModel):
     duration: Optional[int] = None
     max_attempts: Optional[int] = None
     is_published: Optional[bool] = None
+    price: Optional[int] = None
+    module_id: Optional[int] = None
+    restrict_to_assigned: Optional[bool] = None
 
 
 class BankQuizAssignments(BaseModel):
     course_ids: List[int] = []
+
+
+class QuizAddModulesRequest(BaseModel):
+    module_ids: List[int] = []
+    mode: str = "append"
+
+
+class QuizModuleCreate(BaseModel):
+    title: str
+    description: Optional[str] = None
+
+
+class QuizModuleUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+
+
+class QuizStudentAssignItem(BaseModel):
+    user_id: int
+    access_type: str = "granted"  # granted | payment_required
+
+
+class QuizStudentAssignments(BaseModel):
+    students: List[QuizStudentAssignItem] = []
+
+
+class QuizPaymentVerifyRequest(BaseModel):
+    razorpay_payment_id: str
+    razorpay_order_id: str
+    razorpay_signature: str
 
 class ViolationReport(BaseModel):
     lesson_id: int
@@ -3577,12 +3657,19 @@ async def _load_bank_quiz_questions(
     return list(res.scalars().all())
 
 
-def _quiz_question_owner_clause(*, content_item_id: Optional[int] = None, quiz_id: Optional[int] = None):
+def _quiz_question_owner_clause(
+    *,
+    content_item_id: Optional[int] = None,
+    quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
+):
     if content_item_id is not None:
         return models.QuizQuestion.content_item_id == content_item_id
     if quiz_id is not None:
         return models.QuizQuestion.quiz_id == quiz_id
-    raise ValueError("content_item_id or quiz_id required")
+    if quiz_module_id is not None:
+        return models.QuizQuestion.quiz_module_id == quiz_module_id
+    raise ValueError("content_item_id, quiz_id, or quiz_module_id required")
 
 
 async def _count_active_questions_for_owner(
@@ -3590,11 +3677,19 @@ async def _count_active_questions_for_owner(
     *,
     content_item_id: Optional[int] = None,
     quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
 ) -> int:
     stmt = (
         select(func.count())
         .select_from(models.QuizQuestion)
-        .where(_quiz_question_owner_clause(content_item_id=content_item_id, quiz_id=quiz_id), _active_quiz_question_clause())
+        .where(
+            _quiz_question_owner_clause(
+                content_item_id=content_item_id,
+                quiz_id=quiz_id,
+                quiz_module_id=quiz_module_id,
+            ),
+            _active_quiz_question_clause(),
+        )
     )
     return int((await db.execute(stmt)).scalar() or 0)
 
@@ -3602,10 +3697,11 @@ async def _count_active_questions_for_owner(
 async def _max_active_question_order_for_owner(
     db: AsyncSession,
     *,
-    quiz_id: int,
+    quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
 ) -> int:
     stmt = select(func.max(models.QuizQuestion.order)).where(
-        models.QuizQuestion.quiz_id == quiz_id,
+        _quiz_question_owner_clause(quiz_id=quiz_id, quiz_module_id=quiz_module_id),
         _active_quiz_question_clause(),
     )
     value = (await db.execute(stmt)).scalar()
@@ -3617,11 +3713,61 @@ async def _max_question_id_for_owner(
     *,
     content_item_id: Optional[int] = None,
     quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
 ) -> int:
     stmt = select(func.max(models.QuizQuestion.id)).where(
-        _quiz_question_owner_clause(content_item_id=content_item_id, quiz_id=quiz_id)
+        _quiz_question_owner_clause(
+            content_item_id=content_item_id,
+            quiz_id=quiz_id,
+            quiz_module_id=quiz_module_id,
+        )
     )
     return int((await db.execute(stmt)).scalar() or 0)
+
+
+async def _load_module_questions(
+    module_id: int,
+    db: AsyncSession,
+    *,
+    active_only: bool = True,
+) -> List[models.QuizQuestion]:
+    stmt = (
+        select(models.QuizQuestion)
+        .options(selectinload(models.QuizQuestion.options))
+        .where(models.QuizQuestion.quiz_module_id == module_id)
+        .order_by(models.QuizQuestion.order, models.QuizQuestion.id)
+    )
+    if active_only:
+        stmt = stmt.where(_active_quiz_question_clause())
+    res = await db.execute(stmt)
+    return list(res.scalars().all())
+
+
+def _questions_to_input(questions: List[models.QuizQuestion]) -> List[QuizQuestionInput]:
+    out: List[QuizQuestionInput] = []
+    for q in questions:
+        out.append(
+            QuizQuestionInput(
+                prompt=q.prompt,
+                question_type=q.question_type or "single",
+                points=q.points or 1,
+                order=q.order,
+                explanation=getattr(q, "explanation", None),
+                justification=getattr(q, "justification", None),
+                justification_link=getattr(q, "justification_link", None),
+                options=[
+                    QuizOptionInput(
+                        label=o.label,
+                        is_correct=bool(o.is_correct),
+                        order=o.order,
+                        match_side=getattr(o, "match_side", None),
+                        match_key=getattr(o, "match_key", None),
+                    )
+                    for o in (q.options or [])
+                ],
+            )
+        )
+    return out
 
 
 async def _load_questions_by_ids(question_ids: List[int], db: AsyncSession) -> List[models.QuizQuestion]:
@@ -3651,6 +3797,161 @@ def _can_manage_bank_quiz(user: models.User, quiz: models.Quiz) -> bool:
     if user.role == "admin" or is_super_admin_email(user.email):
         return True
     return quiz.creator_id is None or quiz.creator_id == user.id
+
+
+def _quiz_price(quiz: models.Quiz) -> int:
+    try:
+        return max(0, int(getattr(quiz, "price", None) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _normalize_quiz_price(value: Optional[int]) -> int:
+    if value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _quiz_module_or_none(module_id: Optional[int], db: AsyncSession) -> Optional[models.QuizModule]:
+    if not module_id:
+        return None
+    res = await db.execute(select(models.QuizModule).where(models.QuizModule.id == int(module_id)))
+    module = res.scalars().first()
+    if not module:
+        raise HTTPException(status_code=404, detail="Quiz module not found")
+    return module
+
+
+async def _quiz_module_title(module_id: Optional[int], db: AsyncSession) -> Optional[str]:
+    if not module_id:
+        return None
+    res = await db.execute(select(models.QuizModule.title).where(models.QuizModule.id == int(module_id)))
+    return res.scalars().first()
+
+
+async def _student_enrolled_in_assigned_quiz_course(user_id: int, quiz_id: int, db: AsyncSession) -> bool:
+    res = await db.execute(
+        select(models.Enrollment.id)
+        .join(
+            models.QuizCourseAssignment,
+            models.QuizCourseAssignment.course_id == models.Enrollment.course_id,
+        )
+        .where(
+            models.Enrollment.user_id == user_id,
+            models.QuizCourseAssignment.quiz_id == quiz_id,
+        )
+        .limit(1)
+    )
+    return res.scalars().first() is not None
+
+
+async def _get_quiz_student_access(
+    quiz_id: int, user_id: int, db: AsyncSession
+) -> Optional[models.QuizStudentAccess]:
+    res = await db.execute(
+        select(models.QuizStudentAccess).where(
+            models.QuizStudentAccess.quiz_id == quiz_id,
+            models.QuizStudentAccess.user_id == user_id,
+        )
+    )
+    return res.scalars().first()
+
+
+async def _student_bank_quiz_access(
+    quiz: models.Quiz, user: models.User, db: AsyncSession
+) -> dict:
+    """Standalone quiz access. Course-assigned enrolled students keep existing take access."""
+    if _is_staff(user):
+        return {
+            "has_access": True,
+            "payment_required": False,
+            "assigned": True,
+            "access_type": "staff",
+            "is_paid": True,
+        }
+    enrolled_via_course = await _student_enrolled_in_assigned_quiz_course(user.id, quiz.id, db)
+    row = await _get_quiz_student_access(quiz.id, user.id, db)
+    price = _quiz_price(quiz)
+    restrict = bool(getattr(quiz, "restrict_to_assigned", False))
+    granted = bool(row and (row.access_type or "granted") == "granted")
+    paid = bool(row and row.is_paid)
+    assigned = row is not None
+
+    if enrolled_via_course:
+        return {
+            "has_access": True,
+            "payment_required": False,
+            "assigned": assigned,
+            "access_type": "course",
+            "is_paid": paid,
+        }
+
+    if restrict and not assigned:
+        return {
+            "has_access": False,
+            "payment_required": False,
+            "assigned": False,
+            "access_type": None,
+            "is_paid": False,
+        }
+
+    if granted:
+        return {
+            "has_access": True,
+            "payment_required": False,
+            "assigned": True,
+            "access_type": "granted",
+            "is_paid": False,
+        }
+
+    if price <= 0:
+        return {
+            "has_access": True,
+            "payment_required": False,
+            "assigned": assigned,
+            "access_type": row.access_type if row else "open",
+            "is_paid": paid,
+        }
+
+    if paid:
+        return {
+            "has_access": True,
+            "payment_required": False,
+            "assigned": assigned,
+            "access_type": row.access_type if row else "paid",
+            "is_paid": True,
+        }
+
+    return {
+        "has_access": False,
+        "payment_required": True,
+        "assigned": assigned,
+        "access_type": row.access_type if row else "payment_required",
+        "is_paid": False,
+    }
+
+
+async def _require_student_bank_quiz_access(
+    quiz: models.Quiz, user: models.User, db: AsyncSession
+) -> dict:
+    access = await _student_bank_quiz_access(quiz, user, db)
+    if access["has_access"]:
+        return access
+    if access["payment_required"]:
+        raise HTTPException(status_code=402, detail="Payment is required to take this quiz")
+    raise HTTPException(status_code=403, detail="This quiz is not assigned to you")
+
+
+def _apply_quiz_access_payload(payload: dict, access: dict) -> dict:
+    payload["has_access"] = bool(access.get("has_access"))
+    payload["payment_required"] = bool(access.get("payment_required"))
+    payload["assigned"] = bool(access.get("assigned"))
+    payload["access_type"] = access.get("access_type")
+    payload["is_paid"] = bool(access.get("is_paid"))
+    return payload
 
 
 async def _serialize_bank_quiz(
@@ -3691,7 +3992,23 @@ async def _serialize_bank_quiz(
         "created_at": quiz.created_at.isoformat() if quiz.created_at else None,
         "course_ids": course_ids,
         "question_count": q_count,
+        "price": _quiz_price(quiz),
+        "module_id": getattr(quiz, "module_id", None),
+        "restrict_to_assigned": bool(getattr(quiz, "restrict_to_assigned", False)),
     }
+    sel_res = await db.execute(
+        select(models.QuizModuleSelection.module_id).where(models.QuizModuleSelection.quiz_id == quiz.id)
+    )
+    module_ids = [int(mid) for mid in sel_res.scalars().all() if mid]
+    if not module_ids and getattr(quiz, "module_id", None):
+        module_ids = [int(quiz.module_id)]
+    titles = []
+    for mid in module_ids:
+        title = await _quiz_module_title(mid, db)
+        if title:
+            titles.append(title)
+    payload["module_ids"] = module_ids
+    payload["module_title"] = ", ".join(titles) if titles else None
     if questions_payload is not None:
         payload["questions"] = questions_payload
     return payload
@@ -3783,6 +4100,7 @@ async def _insert_questions_for_owner(
     *,
     content_item_id: Optional[int] = None,
     quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
     start_order: int = 0,
     force_order: bool = False,
 ):
@@ -3805,6 +4123,7 @@ async def _insert_questions_for_owner(
         question_rows.append({
             "content_item_id": content_item_id,
             "quiz_id": quiz_id,
+            "quiz_module_id": quiz_module_id,
             "prompt": prompt,
             "question_type": qtype,
             "order": start_order + qi if force_order or q_in.order is None else q_in.order,
@@ -3822,7 +4141,7 @@ async def _insert_questions_for_owner(
     # Multi-row INSERT keeps TiDB round trips low. executemany was still ~1s per
     # question on production and Cloudflare then returned 524 with no CORS header.
     max_id_before = await _max_question_id_for_owner(
-        db, content_item_id=content_item_id, quiz_id=quiz_id
+        db, content_item_id=content_item_id, quiz_id=quiz_id, quiz_module_id=quiz_module_id
     )
     await _bulk_insert_rows(db, models.QuizQuestion, question_rows)
     await db.flush()
@@ -3830,7 +4149,11 @@ async def _insert_questions_for_owner(
     id_stmt = (
         select(models.QuizQuestion.id, models.QuizQuestion.order)
         .where(
-            _quiz_question_owner_clause(content_item_id=content_item_id, quiz_id=quiz_id),
+            _quiz_question_owner_clause(
+                content_item_id=content_item_id,
+                quiz_id=quiz_id,
+                quiz_module_id=quiz_module_id,
+            ),
             models.QuizQuestion.id > max_id_before,
         )
         .order_by(models.QuizQuestion.id)
@@ -3859,6 +4182,7 @@ async def _retire_active_questions(
     *,
     content_item_id: Optional[int] = None,
     quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
 ):
     # Keep old question rows so saved answers still point at a real question.
     stmt = update(models.QuizQuestion).where(_active_quiz_question_clause()).values(is_active=False)
@@ -3866,8 +4190,10 @@ async def _retire_active_questions(
         stmt = stmt.where(models.QuizQuestion.content_item_id == content_item_id)
     elif quiz_id is not None:
         stmt = stmt.where(models.QuizQuestion.quiz_id == quiz_id)
+    elif quiz_module_id is not None:
+        stmt = stmt.where(models.QuizQuestion.quiz_module_id == quiz_module_id)
     else:
-        raise ValueError("content_item_id or quiz_id required")
+        raise ValueError("content_item_id, quiz_id, or quiz_module_id required")
     await db.execute(stmt)
     await db.flush()
 
@@ -3878,14 +4204,17 @@ async def _replace_questions_for_owner(
     *,
     content_item_id: Optional[int] = None,
     quiz_id: Optional[int] = None,
+    quiz_module_id: Optional[int] = None,
     quiz: Optional[models.Quiz] = None,
 ):
     existing_count = await _count_active_questions_for_owner(
-        db, content_item_id=content_item_id, quiz_id=quiz_id
+        db, content_item_id=content_item_id, quiz_id=quiz_id, quiz_module_id=quiz_module_id
     )
 
     if existing_count:
-        await _retire_active_questions(db, content_item_id=content_item_id, quiz_id=quiz_id)
+        await _retire_active_questions(
+            db, content_item_id=content_item_id, quiz_id=quiz_id, quiz_module_id=quiz_module_id
+        )
         if quiz is not None:
             quiz.question_version = _quiz_question_version(quiz) + 1
 
@@ -3894,6 +4223,7 @@ async def _replace_questions_for_owner(
         questions_in,
         content_item_id=content_item_id,
         quiz_id=quiz_id,
+        quiz_module_id=quiz_module_id,
     )
 
 
@@ -3911,6 +4241,24 @@ async def _append_questions_for_quiz(
         db,
         questions_in,
         quiz_id=quiz.id,
+        start_order=start_order,
+        force_order=True,
+    )
+
+
+async def _append_questions_for_module(
+    db: AsyncSession,
+    module_id: int,
+    questions_in: List[QuizQuestionInput],
+):
+    existing_count = await _count_active_questions_for_owner(db, quiz_module_id=module_id)
+    start_order = 0
+    if existing_count:
+        start_order = await _max_active_question_order_for_owner(db, quiz_module_id=module_id) + 1
+    await _insert_questions_for_owner(
+        db,
+        questions_in,
+        quiz_module_id=module_id,
         start_order=start_order,
         force_order=True,
     )
@@ -4411,7 +4759,201 @@ async def list_bank_quizzes(
         q = q.where(models.Quiz.creator_id == current_user.id)
     res = await db.execute(q)
     quizzes = list(res.scalars().all())
-    return [await _serialize_bank_quiz(quiz, db) for quiz in quizzes]
+    out = []
+    for quiz in quizzes:
+        payload = await _serialize_bank_quiz(quiz, db)
+        out.append(payload)
+    return out
+
+
+def _serialize_quiz_module(module: models.QuizModule) -> dict:
+    return {
+        "id": module.id,
+        "title": module.title,
+        "description": module.description,
+        "creator_id": module.creator_id,
+        "created_at": module.created_at.isoformat() if module.created_at else None,
+    }
+
+
+@app.get("/api/v1/quiz-modules")
+async def list_quiz_modules(
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    q = select(models.QuizModule).order_by(models.QuizModule.title.asc(), models.QuizModule.id.asc())
+    if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+        q = q.where(models.QuizModule.creator_id == current_user.id)
+    res = await db.execute(q)
+    out = []
+    for module in res.scalars().all():
+        payload = _serialize_quiz_module(module)
+        payload["question_count"] = await _count_active_questions_for_owner(db, quiz_module_id=module.id)
+        out.append(payload)
+    return out
+
+
+@app.post("/api/v1/quiz-modules")
+async def create_quiz_module(
+    body: QuizModuleCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    title = (body.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Module title is required")
+    module = models.QuizModule(
+        title=title,
+        description=(body.description or "").strip() or None,
+        creator_id=current_user.id,
+        created_at=datetime.utcnow(),
+    )
+    db.add(module)
+    await db.commit()
+    await db.refresh(module)
+    payload = _serialize_quiz_module(module)
+    payload["question_count"] = 0
+    return payload
+
+
+@app.get("/api/v1/quiz-modules/{module_id}")
+async def get_quiz_module(
+    module_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    module = await _quiz_module_or_none(module_id, db)
+    if not module:
+        raise HTTPException(status_code=404, detail="Quiz module not found")
+    if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+        if module.creator_id not in (None, current_user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+    questions = await _load_module_questions(module.id, db)
+    payload = _serialize_quiz_module(module)
+    payload["question_count"] = len(questions)
+    payload["questions"] = [_serialize_quiz_question(q, include_correct=True) for q in questions]
+    return payload
+
+
+@app.put("/api/v1/quiz-modules/{module_id}")
+async def update_quiz_module(
+    module_id: int,
+    body: QuizModuleUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    module = await _quiz_module_or_none(module_id, db)
+    if not module:
+        raise HTTPException(status_code=404, detail="Quiz module not found")
+    if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+        if module.creator_id not in (None, current_user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+    if body.title is not None:
+        title = body.title.strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="Module title is required")
+        module.title = title
+    if body.description is not None:
+        module.description = body.description.strip() or None
+    await db.commit()
+    await db.refresh(module)
+    payload = _serialize_quiz_module(module)
+    payload["question_count"] = await _count_active_questions_for_owner(db, quiz_module_id=module.id)
+    return payload
+
+
+@app.put("/api/v1/quiz-modules/{module_id}/questions")
+async def put_quiz_module_questions(
+    module_id: int,
+    body: QuizPutRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    module = await _quiz_module_or_none(module_id, db)
+    if not module:
+        raise HTTPException(status_code=404, detail="Quiz module not found")
+    if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+        if module.creator_id not in (None, current_user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+    await _replace_questions_for_owner(db, body.questions or [], quiz_module_id=module.id)
+    await db.commit()
+    questions = await _load_module_questions(module.id, db)
+    payload = _serialize_quiz_module(module)
+    payload["question_count"] = len(questions)
+    payload["questions"] = [_serialize_quiz_question(q, include_correct=True) for q in questions]
+    return payload
+
+
+@app.post("/api/v1/quiz-modules/{module_id}/import-excel")
+async def import_quiz_module_excel(
+    module_id: int,
+    request: Request,
+    file: UploadFile = File(...),
+    mode: str = Form("replace"),
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    module = await _quiz_module_or_none(module_id, db)
+    if not module:
+        raise HTTPException(status_code=404, detail="Quiz module not found")
+    if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+        if module.creator_id not in (None, current_user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+    mode_norm = (mode or "replace").strip().lower()
+    if mode_norm not in ("replace", "append"):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose remove old questions and upload, or add these questions to the existing ones.",
+        )
+    try:
+        contents = await file.read()
+        questions = _parse_quiz_excel_to_questions(contents, file.filename or "quiz.xlsx")
+        existing_count = await _count_active_questions_for_owner(db, quiz_module_id=module.id)
+        if existing_count and mode_norm == "append":
+            await _append_questions_for_module(db, module.id, questions)
+        else:
+            await _replace_questions_for_owner(db, questions, quiz_module_id=module.id)
+        await db.commit()
+        saved = await _load_module_questions(module.id, db)
+        payload = _serialize_quiz_module(module)
+        payload["question_count"] = len(saved)
+        payload["questions"] = [_serialize_quiz_question(q, include_correct=True) for q in saved]
+        return payload
+    except HTTPException:
+        await db.rollback()
+        raise
+    except Exception as e:
+        await db.rollback()
+        logger.exception("Module question import failed for module %s: %s", module_id, e)
+        return _cors_json(500, {"detail": f"Module question import failed: {e}"}, request)
+
+
+@app.delete("/api/v1/quiz-modules/{module_id}")
+async def delete_quiz_module(
+    module_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    module = await _quiz_module_or_none(module_id, db)
+    if not module:
+        raise HTTPException(status_code=404, detail="Quiz module not found")
+    if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+        if module.creator_id not in (None, current_user.id):
+            raise HTTPException(status_code=403, detail="Not authorized")
+    await db.execute(
+        update(models.Quiz).where(models.Quiz.module_id == module_id).values(module_id=None)
+    )
+    await db.execute(
+        delete(models.QuizModuleSelection).where(models.QuizModuleSelection.module_id == module_id)
+    )
+    module_questions = await _load_module_questions(module_id, db, active_only=False)
+    module_q_ids = [q.id for q in module_questions]
+    if module_q_ids:
+        await db.execute(delete(models.QuizOption).where(models.QuizOption.question_id.in_(module_q_ids)))
+        await db.execute(delete(models.QuizQuestion).where(models.QuizQuestion.id.in_(module_q_ids)))
+    await db.execute(delete(models.QuizModule).where(models.QuizModule.id == module_id))
+    await db.commit()
+    return {"message": "Quiz module deleted"}
 
 
 @app.post("/api/v1/quizzes")
@@ -4433,6 +4975,9 @@ async def create_bank_quiz(
         is_published=bool(body.is_published),
         creator_id=current_user.id,
         created_at=datetime.utcnow(),
+        price=_normalize_quiz_price(body.price),
+        module_id=(await _quiz_module_or_none(body.module_id, db)).id if body.module_id else None,
+        restrict_to_assigned=bool(body.restrict_to_assigned),
     )
     db.add(quiz)
     await db.flush()
@@ -4457,6 +5002,10 @@ async def list_available_bank_quizzes(
     quizzes = list(res.scalars().all())
     out = []
     for quiz in quizzes:
+        access = await _student_bank_quiz_access(quiz, current_user, db)
+        if not _is_staff(current_user) and bool(getattr(quiz, "restrict_to_assigned", False)):
+            if not access["assigned"] and access.get("access_type") != "course":
+                continue
         payload = await _serialize_bank_quiz(quiz, db)
         stats = await _bank_quiz_attempt_stats(quiz, current_user.id, db)
         payload["attempt_count"] = stats["attempt_count"]
@@ -4464,7 +5013,8 @@ async def list_available_bank_quizzes(
         payload["passed"] = stats["passed"]
         payload["max_attempts"] = stats["max_attempts"]
         payload["attempts_remaining"] = stats["attempts_remaining"]
-        payload["can_attempt"] = stats["can_attempt"]
+        payload["can_attempt"] = bool(stats["can_attempt"] and access["has_access"])
+        _apply_quiz_access_payload(payload, access)
         out.append(payload)
     return out
 
@@ -4618,6 +5168,13 @@ async def update_bank_quiz(
         quiz.max_attempts = _normalize_max_attempts(update_data.get("max_attempts"))
     if body.is_published is not None:
         quiz.is_published = bool(body.is_published)
+    if "price" in update_data:
+        quiz.price = _normalize_quiz_price(update_data.get("price"))
+    if "module_id" in update_data:
+        module_id = update_data.get("module_id")
+        quiz.module_id = (await _quiz_module_or_none(module_id, db)).id if module_id else None
+    if "restrict_to_assigned" in update_data:
+        quiz.restrict_to_assigned = bool(update_data.get("restrict_to_assigned"))
     await db.commit()
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     return await _serialize_bank_quiz(quiz, db, include_questions=True)
@@ -4643,6 +5200,8 @@ async def delete_bank_quiz(
         await db.execute(delete(models.QuizOption).where(models.QuizOption.question_id.in_(q_ids)))
         await db.execute(delete(models.QuizQuestion).where(models.QuizQuestion.id.in_(q_ids)))
     await db.execute(delete(models.QuizCourseAssignment).where(models.QuizCourseAssignment.quiz_id == quiz_id))
+    await db.execute(delete(models.QuizStudentAccess).where(models.QuizStudentAccess.quiz_id == quiz_id))
+    await db.execute(delete(models.QuizModuleSelection).where(models.QuizModuleSelection.quiz_id == quiz_id))
     await db.execute(delete(models.Quiz).where(models.Quiz.id == quiz_id))
     await db.commit()
     return {"message": "Quiz deleted"}
@@ -4670,6 +5229,67 @@ async def put_bank_quiz_questions(
     return await _serialize_bank_quiz(quiz, db, include_questions=True)
 
 
+@app.post("/api/v1/quizzes/{quiz_id}/add-modules")
+async def add_modules_to_bank_quiz(
+    quiz_id: int,
+    body: QuizAddModulesRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    quiz = await _get_bank_quiz_or_404(quiz_id, db)
+    if not _can_manage_bank_quiz(current_user, quiz):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    module_ids = []
+    for mid in body.module_ids or []:
+        if isinstance(mid, int) and mid not in module_ids:
+            module_ids.append(mid)
+    if not module_ids:
+        raise HTTPException(status_code=400, detail="Select one or more modules to add to the quiz.")
+    mode_norm = (body.mode or "append").strip().lower()
+    if mode_norm not in ("replace", "append"):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose remove old questions and add the modules, or add these module questions to the existing ones.",
+        )
+    copied: List[QuizQuestionInput] = []
+    for mid in module_ids:
+        module = await _quiz_module_or_none(mid, db)
+        if not module:
+            raise HTTPException(status_code=404, detail="Quiz module not found")
+        if current_user.role != "admin" and not is_super_admin_email(current_user.email):
+            if module.creator_id not in (None, current_user.id):
+                raise HTTPException(status_code=403, detail="Not authorized")
+        questions = await _load_module_questions(module.id, db)
+        if not questions:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Module '{module.title}' has no saved questions yet.",
+            )
+        copied.extend(_questions_to_input(questions))
+    existing_count = await _count_active_questions_for_owner(db, quiz_id=quiz.id)
+    if existing_count and mode_norm == "append":
+        await _append_questions_for_quiz(db, quiz, copied)
+    else:
+        await _replace_questions_for_owner(db, copied, quiz_id=quiz.id, quiz=quiz)
+    existing_sel = await db.execute(
+        select(models.QuizModuleSelection.module_id).where(models.QuizModuleSelection.quiz_id == quiz.id)
+    )
+    already = set(existing_sel.scalars().all())
+    if mode_norm == "replace":
+        await db.execute(
+            delete(models.QuizModuleSelection).where(models.QuizModuleSelection.quiz_id == quiz.id)
+        )
+        already = set()
+    for mid in module_ids:
+        if mid not in already:
+            db.add(models.QuizModuleSelection(quiz_id=quiz.id, module_id=mid))
+    if not quiz.module_id:
+        quiz.module_id = module_ids[0]
+    await db.commit()
+    quiz = await _get_bank_quiz_or_404(quiz_id, db)
+    return await _serialize_bank_quiz(quiz, db, include_questions=True)
+
+
 @app.put("/api/v1/quizzes/{quiz_id}/assignments")
 async def put_bank_quiz_assignments(
     quiz_id: int,
@@ -4684,6 +5304,213 @@ async def put_bank_quiz_assignments(
     await db.commit()
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     return await _serialize_bank_quiz(quiz, db)
+
+
+@app.get("/api/v1/quizzes/{quiz_id}/students")
+async def list_bank_quiz_students(
+    quiz_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    quiz = await _get_bank_quiz_or_404(quiz_id, db)
+    if not _can_manage_bank_quiz(current_user, quiz):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    res = await db.execute(
+        select(models.QuizStudentAccess, models.User)
+        .join(models.User, models.QuizStudentAccess.user_id == models.User.id)
+        .where(models.QuizStudentAccess.quiz_id == quiz_id)
+        .order_by(models.User.full_name.asc(), models.User.email.asc())
+    )
+    return [
+        {
+            "user_id": user.id,
+            "full_name": user.full_name,
+            "email": user.email,
+            "access_type": row.access_type or "granted",
+            "is_paid": bool(row.is_paid),
+            "assigned_at": row.assigned_at.isoformat() if row.assigned_at else None,
+            "paid_at": row.paid_at.isoformat() if row.paid_at else None,
+        }
+        for row, user in res.all()
+    ]
+
+
+@app.put("/api/v1/quizzes/{quiz_id}/students")
+async def put_bank_quiz_students(
+    quiz_id: int,
+    body: QuizStudentAssignments,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(require_instructor_or_admin),
+):
+    quiz = await _get_bank_quiz_or_404(quiz_id, db)
+    if not _can_manage_bank_quiz(current_user, quiz):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    wanted: Dict[int, str] = {}
+    for item in body.students or []:
+        access_type = (item.access_type or "granted").strip().lower()
+        if access_type not in ("granted", "payment_required"):
+            raise HTTPException(status_code=400, detail="access_type must be granted or payment_required")
+        wanted[int(item.user_id)] = access_type
+    if wanted:
+        users_res = await db.execute(
+            select(models.User.id).where(
+                models.User.id.in_(list(wanted.keys())),
+                models.User.role == "student",
+            )
+        )
+        valid_ids = set(users_res.scalars().all())
+        missing = [uid for uid in wanted if uid not in valid_ids]
+        if missing:
+            raise HTTPException(status_code=400, detail="One or more selected users are not students")
+
+    existing_res = await db.execute(
+        select(models.QuizStudentAccess).where(models.QuizStudentAccess.quiz_id == quiz_id)
+    )
+    existing = {row.user_id: row for row in existing_res.scalars().all()}
+    for uid, row in existing.items():
+        if uid not in wanted:
+            await db.delete(row)
+    for uid, access_type in wanted.items():
+        row = existing.get(uid)
+        if row:
+            row.access_type = access_type
+            if access_type == "granted":
+                row.is_paid = False
+        else:
+            db.add(
+                models.QuizStudentAccess(
+                    quiz_id=quiz_id,
+                    user_id=uid,
+                    access_type=access_type,
+                    is_paid=False,
+                    assigned_at=datetime.utcnow(),
+                )
+            )
+    await db.commit()
+    return await list_bank_quiz_students(quiz_id, db, current_user)
+
+
+async def _unlock_quiz_payment(db: AsyncSession, quiz_id: int, user_id: int) -> None:
+    row = await _get_quiz_student_access(quiz_id, user_id, db)
+    if row:
+        row.is_paid = True
+        row.paid_at = datetime.utcnow()
+        if (row.access_type or "") != "granted":
+            row.access_type = "payment_required"
+    else:
+        db.add(
+            models.QuizStudentAccess(
+                quiz_id=quiz_id,
+                user_id=user_id,
+                access_type="payment_required",
+                is_paid=True,
+                assigned_at=datetime.utcnow(),
+                paid_at=datetime.utcnow(),
+            )
+        )
+    await db.commit()
+
+
+@app.post("/api/v1/quizzes/{quiz_id}/create-order")
+async def create_quiz_payment_order(
+    quiz_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    quiz = await _get_bank_quiz_or_404(quiz_id, db)
+    if not quiz.is_published and not _is_staff(current_user):
+        return _cors_json(403, {"detail": "Quiz is not published"}, request)
+    access = await _student_bank_quiz_access(quiz, current_user, db)
+    if access["has_access"]:
+        return _cors_json(200, {"free": True, "already_unlocked": True, "amount": 0, "currency": "INR"}, request)
+    if bool(getattr(quiz, "restrict_to_assigned", False)) and not access["assigned"]:
+        return _cors_json(403, {"detail": "This quiz is not assigned to you"}, request)
+    amount_value = _quiz_price(quiz)
+    if amount_value <= 0:
+        await _unlock_quiz_payment(db, quiz.id, current_user.id)
+        return _cors_json(200, {"free": True, "amount": 0, "currency": "INR"}, request)
+    if not _razorpay_configured():
+        return _cors_json(400, {
+            "detail": "Razorpay is not configured on the server (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET).",
+        }, request)
+    rzp = get_razorpay_client()
+    order_data = {
+        "amount": amount_value * 100,
+        "currency": "INR",
+        "payment_capture": 1,
+        "notes": {
+            "quiz_id": str(quiz.id),
+            "user_id": str(current_user.id),
+            "kind": "quiz",
+        },
+    }
+    try:
+        order = await asyncio.wait_for(
+            asyncio.to_thread(rzp.order.create, data=order_data),
+            timeout=15,
+        )
+    except asyncio.TimeoutError:
+        return _cors_json(400, {"detail": "Payment gateway timed out. Please try again."}, request)
+    except Exception as e:
+        logger.exception("Quiz Razorpay order failed for quiz %s: %s", quiz.id, e)
+        return _cors_json(400, {"detail": f"Could not start payment with Razorpay: {e}"}, request)
+    order_payload = dict(order) if not isinstance(order, dict) else dict(order)
+    order_payload["key_id"] = RAZORPAY_KEY_ID
+    order_payload["final_amount"] = amount_value
+    order_payload["free"] = False
+    return _cors_json(200, order_payload, request)
+
+
+@app.post("/api/v1/quizzes/{quiz_id}/payment/verify")
+async def verify_quiz_payment(
+    quiz_id: int,
+    payload: QuizPaymentVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    quiz = await _get_bank_quiz_or_404(quiz_id, db)
+    if not quiz.is_published and not _is_staff(current_user):
+        raise HTTPException(status_code=403, detail="Quiz is not published")
+    access = await _student_bank_quiz_access(quiz, current_user, db)
+    if bool(getattr(quiz, "restrict_to_assigned", False)) and not access["assigned"] and access.get("access_type") != "course":
+        raise HTTPException(status_code=403, detail="This quiz is not assigned to you")
+    amount_value = _quiz_price(quiz)
+    if amount_value <= 0 or access["has_access"]:
+        await _unlock_quiz_payment(db, quiz.id, current_user.id)
+        return {"message": "Quiz unlocked", "quiz_id": quiz.id}
+    rzp = get_razorpay_client()
+    try:
+        await asyncio.to_thread(
+            rzp.utility.verify_payment_signature,
+            {
+                "razorpay_order_id": payload.razorpay_order_id,
+                "razorpay_payment_id": payload.razorpay_payment_id,
+                "razorpay_signature": payload.razorpay_signature,
+            },
+        )
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payment signature verification failed")
+    try:
+        payment = await asyncio.wait_for(
+            asyncio.to_thread(rzp.payment.fetch, payload.razorpay_payment_id),
+            timeout=15,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=400, detail="Could not verify payment (gateway timeout). Contact support with your payment ID.")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Unable to fetch payment details: {str(e)}")
+    paid_amount = int(payment.get("amount") or 0)
+    payment_status = str(payment.get("status") or "").lower()
+    if paid_amount != amount_value * 100:
+        raise HTTPException(status_code=400, detail="Payment amount mismatch")
+    if payment_status not in {"captured", "authorized"}:
+        raise HTTPException(status_code=400, detail=f"Payment not successful (status: {payment_status or 'unknown'})")
+    notes = payment.get("notes") or {}
+    if str(notes.get("quiz_id") or "") not in ("", str(quiz.id)):
+        raise HTTPException(status_code=400, detail="Payment does not match this quiz")
+    await _unlock_quiz_payment(db, quiz.id, current_user.id)
+    return {"message": "Quiz unlocked", "quiz_id": quiz.id}
 
 
 def _parse_quiz_excel_to_questions(contents: bytes, filename: str) -> List[QuizQuestionInput]:
@@ -4943,6 +5770,7 @@ async def take_bank_quiz(
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     if not quiz.is_published and not _is_staff(current_user):
         raise HTTPException(status_code=403, detail="Quiz is not published")
+    await _require_student_bank_quiz_access(quiz, current_user, db)
     questions = await _load_bank_quiz_questions(quiz_id, db)
     stats = await _bank_quiz_attempt_stats(quiz, current_user.id, db)
     max_attempts = stats["max_attempts"]
@@ -4970,6 +5798,7 @@ async def my_bank_quiz_attempts(
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     if not quiz.is_published and not _is_staff(current_user):
         raise HTTPException(status_code=403, detail="Quiz is not published")
+    await _require_student_bank_quiz_access(quiz, current_user, db)
     stats = await _bank_quiz_attempt_stats(quiz, current_user.id, db)
     attempts = stats.pop("attempts")
     return {
@@ -4999,6 +5828,7 @@ async def submit_bank_quiz(
     quiz = await _get_bank_quiz_or_404(quiz_id, db)
     if not quiz.is_published and not _is_staff(current_user):
         raise HTTPException(status_code=403, detail="Quiz is not published")
+    await _require_student_bank_quiz_access(quiz, current_user, db)
     stats = await _bank_quiz_attempt_stats(quiz, current_user.id, db)
     if not stats["can_attempt"] and not _is_staff(current_user):
         raise HTTPException(
