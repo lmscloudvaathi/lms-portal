@@ -15,7 +15,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import API_BASE_URL, { resolveMediaUrl } from "./config";
+import API_BASE_URL, { API_ORIGIN, resolveMediaUrl } from "./config";
 import ThumbnailPicker from "./components/ThumbnailPicker";
 
 type QuizQuestionType = "single" | "true_false" | "multi" | "matching";
@@ -129,6 +129,27 @@ const emptyQuestion = (type: QuizQuestionType = "single"): QuizQuestionDraft => 
 
 const authHeaders = () => ({ Authorization: `Bearer ${localStorage.getItem("token")}` });
 
+const quizModuleApiAvailable = async (): Promise<boolean> => {
+  try {
+    const res = await axios.get(`${API_ORIGIN}/openapi.json`, { timeout: 12000 });
+    const paths = res.data?.paths;
+    if (paths && typeof paths === "object") {
+      return Object.prototype.hasOwnProperty.call(paths, "/api/v1/quiz-modules");
+    }
+  } catch {
+    // Probe only if the API description cannot be read.
+  }
+  try {
+    const res = await axios.get(`${API_BASE_URL}/quiz-modules`, {
+      headers: authHeaders(),
+      validateStatus: () => true,
+    });
+    return res.status !== 404 && res.status !== 405;
+  } catch {
+    return false;
+  }
+};
+
 type MetaFieldsProps = {
   title: string;
   setTitle: (v: string) => void;
@@ -148,6 +169,7 @@ type MetaFieldsProps = {
   courses: CourseOpt[];
   toggleCourse: (id: number) => void;
   showPublishToggle?: boolean;
+  showPricingFields?: boolean;
   price: string;
   setPrice: (v: string) => void;
   moduleId: string;
@@ -177,6 +199,7 @@ const MetaFields = ({
   courses,
   toggleCourse,
   showPublishToggle = false,
+  showPricingFields = true,
   price,
   setPrice,
   restrictToAssigned,
@@ -208,29 +231,33 @@ const MetaFields = ({
       <label className="mb-2 block text-xs font-bold uppercase tracking-wide text-slate-500">Thumbnail</label>
       <ThumbnailPicker compact value={imageUrl} onChange={setImageUrl} />
     </div>
-    <div className="grid gap-4 sm:grid-cols-2">
-      <div>
-        <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">
-          Price (optional, ₹)
+    {showPricingFields && (
+      <>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">
+              Price (optional, ₹)
+            </label>
+            <input
+              type="number"
+              min={0}
+              value={price}
+              onChange={(e) => setPrice(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-[#005EB8]"
+              placeholder="0 = free"
+            />
+          </div>
+        </div>
+        <label className="flex items-center gap-2 text-sm font-semibold text-slate-700">
+          <input
+            type="checkbox"
+            checked={restrictToAssigned}
+            onChange={(e) => setRestrictToAssigned(e.target.checked)}
+          />
+          Only assigned students can see this quiz
         </label>
-        <input
-          type="number"
-          min={0}
-          value={price}
-          onChange={(e) => setPrice(e.target.value)}
-          className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-[#005EB8]"
-          placeholder="0 = free"
-        />
-      </div>
-    </div>
-    <label className="flex items-center gap-2 text-sm font-semibold text-slate-700">
-      <input
-        type="checkbox"
-        checked={restrictToAssigned}
-        onChange={(e) => setRestrictToAssigned(e.target.checked)}
-      />
-      Only assigned students can see this quiz
-    </label>
+      </>
+    )}
     <div className="grid gap-4 sm:grid-cols-2">
       <div>
         <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-slate-500">Pass %</label>
@@ -382,8 +409,8 @@ const QuizUploadOverlay = ({
             <h2 className="mt-4 text-xl font-extrabold text-slate-800">Uploaded successfully</h2>
             <p className="mt-2 text-sm text-slate-600">
               {questionCount > 0
-                ? `${questionCount} question${questionCount === 1 ? "" : "s"} saved in this module.`
-                : "Module questions saved."}
+                ? `${questionCount} question${questionCount === 1 ? "" : "s"} saved.`
+                : "Questions saved."}
             </p>
             <button
               type="button"
@@ -416,6 +443,8 @@ const CreateQuiz = () => {
   const [pendingStudentIds, setPendingStudentIds] = useState<number[]>([]);
   const [assignAccessType, setAssignAccessType] = useState<"granted" | "payment_required">("granted");
   const studentMenuRef = useRef<HTMLDivElement | null>(null);
+  const moduleApiReadyRef = useRef<boolean | null>(null);
+  const [moduleApiReady, setModuleApiReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -453,27 +482,37 @@ const CreateQuiz = () => {
   const loadList = useCallback(async () => {
     setLoading(true);
     try {
-      const [qRes, cRes, mRes, sRes] = await Promise.all([
+      if (moduleApiReadyRef.current == null) {
+        const ready = await quizModuleApiAvailable();
+        moduleApiReadyRef.current = ready;
+        setModuleApiReady(ready);
+      }
+      const moduleReady = Boolean(moduleApiReadyRef.current);
+      const requests: Array<Promise<any>> = [
         axios.get(`${API_BASE_URL}/quizzes`, { headers: authHeaders() }),
         axios.get(`${API_BASE_URL}/instructor/quiz-courses`, { headers: authHeaders() }),
-        axios.get(`${API_BASE_URL}/quiz-modules`, { headers: authHeaders() }),
-        axios.get(`${API_BASE_URL}/admin/students`, { headers: authHeaders() }),
-      ]);
-      setQuizzes(Array.isArray(qRes.data) ? qRes.data : []);
-      setCourses(Array.isArray(cRes.data) ? cRes.data : []);
-      setModules(Array.isArray(mRes.data) ? mRes.data : []);
+      ];
+      if (moduleReady) {
+        requests.push(axios.get(`${API_BASE_URL}/quiz-modules`, { headers: authHeaders() }));
+        requests.push(axios.get(`${API_BASE_URL}/admin/students`, { headers: authHeaders() }));
+      }
+      const [qRes, cRes, mRes, sRes] = await Promise.allSettled(requests);
+      if (qRes.status === "fulfilled") {
+        setQuizzes(Array.isArray(qRes.value.data) ? qRes.value.data : []);
+      } else {
+        setQuizzes([]);
+        const detail = qRes.reason?.response?.data?.detail;
+        triggerToast(typeof detail === "string" ? detail : "Failed to load quizzes.", "error");
+      }
+      setCourses(cRes.status === "fulfilled" && Array.isArray(cRes.value.data) ? cRes.value.data : []);
+      setModules(
+        moduleReady && mRes?.status === "fulfilled" && Array.isArray(mRes.value.data) ? mRes.value.data : []
+      );
       setStudents(
-        Array.isArray(sRes.data)
-          ? sRes.data.map((s: any) => ({ id: s.id, full_name: s.full_name, email: s.email }))
+        moduleReady && sRes?.status === "fulfilled" && Array.isArray(sRes.value.data)
+          ? sRes.value.data.map((s: any) => ({ id: s.id, full_name: s.full_name, email: s.email }))
           : []
       );
-    } catch (err: any) {
-      setQuizzes([]);
-      setCourses([]);
-      setModules([]);
-      setStudents([]);
-      const detail = err?.response?.data?.detail;
-      triggerToast(typeof detail === "string" ? detail : "Failed to load quizzes.", "error");
     } finally {
       setLoading(false);
     }
@@ -610,14 +649,18 @@ const CreateQuiz = () => {
       setSelectedModuleIds(Array.isArray(q.module_ids) ? q.module_ids : q.module_id ? [q.module_id] : []);
       setActiveModuleId(null);
       setRestrictToAssigned(Boolean(q.restrict_to_assigned));
-      try {
-        const assignRes = await axios.get(`${API_BASE_URL}/quizzes/${id}/students`, { headers: authHeaders() });
-        const next: Record<number, "granted" | "payment_required"> = {};
-        (Array.isArray(assignRes.data) ? assignRes.data : []).forEach((row: any) => {
-          next[Number(row.user_id)] = row.access_type === "payment_required" ? "payment_required" : "granted";
-        });
-        setStudentAssign(next);
-      } catch {
+      if (moduleApiReadyRef.current) {
+        try {
+          const assignRes = await axios.get(`${API_BASE_URL}/quizzes/${id}/students`, { headers: authHeaders() });
+          const next: Record<number, "granted" | "payment_required"> = {};
+          (Array.isArray(assignRes.data) ? assignRes.data : []).forEach((row: any) => {
+            next[Number(row.user_id)] = row.access_type === "payment_required" ? "payment_required" : "granted";
+          });
+          setStudentAssign(next);
+        } catch {
+          setStudentAssign({});
+        }
+      } else {
         setStudentAssign({});
       }
       if (q.questions?.length) {
@@ -666,7 +709,11 @@ const CreateQuiz = () => {
 
   const validateQuestions = (): string | null => {
     const real = questions.filter((q) => q.prompt.trim());
-    if (!real.length) return "Add module questions to the quiz first.";
+    if (!real.length) {
+      return moduleApiReadyRef.current
+        ? "Add module questions to the quiz first."
+        : "Upload or add at least one question.";
+    }
     for (let i = 0; i < real.length; i++) {
       const q = real[i];
       if (q.question_type === "matching") {
@@ -712,16 +759,25 @@ const CreateQuiz = () => {
           max_attempts: resolvedMaxAttempts(),
           is_published: false,
           course_ids: courseIds,
-          price: Math.max(0, Number(price) || 0),
-          module_id: moduleId ? Number(moduleId) : null,
-          restrict_to_assigned: restrictToAssigned,
+          ...(moduleApiReadyRef.current
+            ? {
+                price: Math.max(0, Number(price) || 0),
+                module_id: moduleId ? Number(moduleId) : null,
+                restrict_to_assigned: restrictToAssigned,
+              }
+            : {}),
         },
         { headers: authHeaders() }
       );
-      triggerToast("Quiz created. Select modules, add their questions, then publish.", "success");
-      if (created.data?.id) {
-        await openManage(created.data.id);
+      if (moduleApiReadyRef.current) {
+        triggerToast("Quiz created. Select modules, add their questions, then publish.", "success");
+        if (created.data?.id) {
+          await openManage(created.data.id);
+        } else {
+          await backToList();
+        }
       } else {
+        triggerToast("Quiz created. Open it to upload questions from the template.", "success");
         await backToList();
       }
     } catch (e: any) {
@@ -749,9 +805,13 @@ const CreateQuiz = () => {
           duration: duration ? Number(duration) : null,
           max_attempts: resolvedMaxAttempts(),
           is_published: isPublished,
-          price: Math.max(0, Number(price) || 0),
-          module_id: moduleId ? Number(moduleId) : null,
-          restrict_to_assigned: restrictToAssigned,
+          ...(moduleApiReadyRef.current
+            ? {
+                price: Math.max(0, Number(price) || 0),
+                module_id: moduleId ? Number(moduleId) : null,
+                restrict_to_assigned: restrictToAssigned,
+              }
+            : {}),
         },
         { headers: authHeaders() }
       );
@@ -760,16 +820,18 @@ const CreateQuiz = () => {
         { course_ids: courseIds },
         { headers: authHeaders() }
       );
-      await axios.put(
-        `${API_BASE_URL}/quizzes/${editingId}/students`,
-        {
-          students: Object.entries(studentAssign).map(([userId, accessType]) => ({
-            user_id: Number(userId),
-            access_type: accessType,
-          })),
-        },
-        { headers: authHeaders() }
-      );
+      if (moduleApiReadyRef.current) {
+        await axios.put(
+          `${API_BASE_URL}/quizzes/${editingId}/students`,
+          {
+            students: Object.entries(studentAssign).map(([userId, accessType]) => ({
+              user_id: Number(userId),
+              access_type: accessType,
+            })),
+          },
+          { headers: authHeaders() }
+        );
+      }
       triggerToast("Quiz details saved.", "success");
       await loadList();
     } catch (e: any) {
@@ -795,9 +857,13 @@ const CreateQuiz = () => {
           duration: duration ? Number(duration) : null,
           max_attempts: resolvedMaxAttempts(),
           is_published: publish,
-          price: Math.max(0, Number(price) || 0),
-          module_id: moduleId ? Number(moduleId) : null,
-          restrict_to_assigned: restrictToAssigned,
+          ...(moduleApiReadyRef.current
+            ? {
+                price: Math.max(0, Number(price) || 0),
+                module_id: moduleId ? Number(moduleId) : null,
+                restrict_to_assigned: restrictToAssigned,
+              }
+            : {}),
         },
         { headers: authHeaders() }
       );
@@ -806,16 +872,18 @@ const CreateQuiz = () => {
         { course_ids: courseIds },
         { headers: authHeaders() }
       );
-      await axios.put(
-        `${API_BASE_URL}/quizzes/${editingId}/students`,
-        {
-          students: Object.entries(studentAssign).map(([userId, accessType]) => ({
-            user_id: Number(userId),
-            access_type: accessType,
-          })),
-        },
-        { headers: authHeaders() }
-      );
+      if (moduleApiReadyRef.current) {
+        await axios.put(
+          `${API_BASE_URL}/quizzes/${editingId}/students`,
+          {
+            students: Object.entries(studentAssign).map(([userId, accessType]) => ({
+              user_id: Number(userId),
+              access_type: accessType,
+            })),
+          },
+          { headers: authHeaders() }
+        );
+      }
       await axios.put(
         `${API_BASE_URL}/quizzes/${editingId}/questions`,
         {
@@ -873,6 +941,56 @@ const CreateQuiz = () => {
   };
 
   const hasExistingQuestions = () => questions.some((q) => q.prompt.trim());
+
+  const requestImport = (file: File | null) => {
+    if (!file || !editingId) {
+      triggerToast("Open a created quiz first, then upload the template.", "error");
+      return;
+    }
+    if (hasExistingQuestions()) {
+      setPendingImportFile(file);
+      setPendingImportModule(false);
+      return;
+    }
+    void importExcel(file, "replace");
+  };
+
+  const importExcel = async (file: File | null, mode: "replace" | "append") => {
+    if (!file || !editingId) {
+      triggerToast("Open a created quiz first, then upload the template.", "error");
+      return;
+    }
+    setPendingImportFile(null);
+    setPendingImportModule(false);
+    setUploadSuccess(false);
+    setUploadedCount(0);
+    setUploading(true);
+    setSaving(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("mode", mode);
+      const res = await axios.post(`${API_BASE_URL}/quizzes/${editingId}/import-excel`, form, {
+        headers: authHeaders(),
+        timeout: 10 * 60 * 1000,
+      });
+      const q: BankQuiz = res.data;
+      if (q.questions?.length) {
+        setQuestions(mapBankQuestions(q.questions));
+      }
+      const count = Number(q.question_count || q.questions?.length || 0);
+      setUploadedCount(count);
+      setUploadSuccess(true);
+      triggerToast("Uploaded successfully.", "success");
+      await loadList();
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail;
+      triggerToast(typeof detail === "string" ? detail : "Import failed.", "error");
+    } finally {
+      setUploading(false);
+      setSaving(false);
+    }
+  };
 
   const requestModuleImport = (file: File | null) => {
     if (!file || !activeModuleId) {
@@ -970,7 +1088,12 @@ const CreateQuiz = () => {
 
   const setPublishFromList = async (quiz: BankQuiz, publish: boolean) => {
     if (publish && !quiz.question_count) {
-      triggerToast("Open the quiz, add module questions, then publish.", "error");
+      triggerToast(
+        moduleApiReadyRef.current
+          ? "Open the quiz, add module questions, then publish."
+          : "Open the quiz and upload questions before publishing.",
+        "error"
+      );
       return;
     }
     try {
@@ -991,7 +1114,12 @@ const CreateQuiz = () => {
     if (publish) {
       const filled = questions.filter((q) => q.prompt.trim()).length;
       if (!filled) {
-        triggerToast("Add module questions to the quiz before publishing.", "error");
+        triggerToast(
+          moduleApiReadyRef.current
+            ? "Add module questions to the quiz before publishing."
+            : "Add or upload questions before publishing.",
+          "error"
+        );
         return;
       }
       await saveQuestionsAndMaybePublish(true);
@@ -1059,6 +1187,7 @@ const CreateQuiz = () => {
     restrictToAssigned,
     setRestrictToAssigned,
     moduleLocked: view === "create" && Boolean(activeModuleId),
+    showPricingFields: moduleApiReady,
   };
 
   const createModule = async () => {
@@ -1096,7 +1225,7 @@ const CreateQuiz = () => {
   };
 
   const persistStudentAssign = async (next: Record<number, "granted" | "payment_required">) => {
-    if (!editingId) return;
+    if (!editingId || !moduleApiReadyRef.current) return;
     await axios.put(
       `${API_BASE_URL}/quizzes/${editingId}/students`,
       {
@@ -1181,9 +1310,9 @@ const CreateQuiz = () => {
         </div>
         <p className="mb-3 line-clamp-2 text-sm text-slate-500">{q.description || "No description"}</p>
         <p className="mb-4 text-xs font-semibold text-slate-400">
-          {q.module_title ? `${q.module_title} · ` : ""}
+          {moduleApiReady && q.module_title ? `${q.module_title} · ` : ""}
           {q.question_count} question{q.question_count === 1 ? "" : "s"} · Pass {q.pass_percent}%
-          {Number(q.price || 0) > 0 ? ` · ₹${q.price}` : " · Free"}
+          {moduleApiReady ? (Number(q.price || 0) > 0 ? ` · ₹${q.price}` : " · Free") : ""}
         </p>
         <div className="flex flex-wrap gap-2">
           <button
@@ -1434,7 +1563,9 @@ const CreateQuiz = () => {
             Create quiz
           </h1>
           <p className="mb-5 text-sm text-slate-500">
-            Step 1: add title, description, and thumbnail. After creating, select modules, add their questions, then publish.
+            {moduleApiReady
+              ? "Step 1: add title, description, and thumbnail. After creating, select modules, add their questions, then publish."
+              : "Step 1: add title, description, and thumbnail. After creating, open the quiz to upload questions."}
           </p>
           <MetaFields {...metaProps} />
         </div>
@@ -1496,11 +1627,81 @@ const CreateQuiz = () => {
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <h1 className="mb-1 text-xl font-extrabold text-slate-800">Manage quiz</h1>
           <p className="mb-5 text-sm text-slate-500">
-            Step 2: select modules, add their saved questions into this quiz, then publish.
+            {moduleApiReady
+              ? "Step 2: select modules, add their saved questions into this quiz, then publish."
+              : "Step 2: upload questions from the Excel template (with answers), then publish."}
           </p>
           <MetaFields {...metaProps} showPublishToggle />
         </div>
 
+        {!moduleApiReady && (
+        <div className="relative rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-lg font-bold text-slate-800">
+                <FileSpreadsheet className="text-[#005EB8]" size={20} /> Upload quiz template
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Download the template, fill questions with correct answers, then upload. If this quiz already has questions, choose whether to remove the old ones or add the new ones.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => void downloadTemplate()}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-60"
+              >
+                <Download size={16} /> Download template
+              </button>
+              <label
+                className={`inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#005EB8] px-4 py-2 text-sm font-bold text-white ${
+                  uploading || saving ? "pointer-events-none opacity-60" : ""
+                }`}
+              >
+                {uploading ? (
+                  <>
+                    <Loader2 size={16} className="animate-spin" /> Uploading…
+                  </>
+                ) : (
+                  <>
+                    <Upload size={16} /> Upload Excel
+                  </>
+                )}
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  disabled={uploading}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] || null;
+                    e.target.value = "";
+                    requestImport(f);
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+          <ul className="list-disc space-y-1 pl-5 text-xs text-slate-500">
+            <li>
+              <span className="font-semibold">single / multi:</span> option_a–d + <code className="rounded bg-slate-100 px-1">correct</code> (A or A,C)
+            </li>
+            <li>
+              <span className="font-semibold">true_false:</span> <code className="rounded bg-slate-100 px-1">correct</code> = True or False
+            </li>
+            <li>
+              <span className="font-semibold">matching:</span> match_left / match_right with the same prompt per pair
+            </li>
+            <li>
+              <span className="font-semibold">explanation</span> /{" "}
+              <span className="font-semibold">justification</span> /{" "}
+              <span className="font-semibold">justification_link</span> (all optional): shown after submit under View answers; link opens in a new tab
+            </li>
+          </ul>
+        </div>
+        )}
+
+        {moduleApiReady && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <h2 className="mb-1 text-lg font-bold text-slate-800">Add modules to quiz</h2>
           <p className="mb-4 text-sm text-slate-500">
@@ -1564,7 +1765,9 @@ const CreateQuiz = () => {
             </div>
           )}
         </div>
+        )}
 
+        {moduleApiReady && (
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <h2 className="mb-1 text-lg font-bold text-slate-800">Assign to students</h2>
           <p className="mb-4 text-sm text-slate-500">
@@ -1686,6 +1889,7 @@ const CreateQuiz = () => {
             </div>
           )}
         </div>
+        )}
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="mb-4 flex items-center justify-between">
@@ -1694,16 +1898,31 @@ const CreateQuiz = () => {
                 Questions ({questions.filter((q) => q.prompt.trim()).length})
               </h2>
               <p className="mt-1 text-sm text-slate-500">
-                Questions added from the selected modules appear here. Review them, then publish.
+                {moduleApiReady
+                  ? "Questions added from the selected modules appear here. Review them, then publish."
+                  : "Uploaded questions appear here. You can also add or edit questions manually, then publish."}
               </p>
             </div>
+            {moduleApiReady ? null : (
+              <button
+                type="button"
+                onClick={() => setQuestions((prev) => [...prev, emptyQuestion("single")])}
+                className="inline-flex items-center gap-1 rounded-xl bg-slate-100 px-3 py-2 text-sm font-bold text-slate-700"
+              >
+                <Plus size={16} /> Add question
+              </button>
+            )}
           </div>
 
           {!hasExistingQuestions() ? (
             <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 p-8 text-center">
               <ClipboardList className="mx-auto mb-3 text-slate-300" size={32} />
               <p className="font-semibold text-slate-700">No questions in this quiz yet</p>
-              <p className="mt-1 text-sm text-slate-500">Select one or more modules, then add their saved questions.</p>
+              <p className="mt-1 text-sm text-slate-500">
+                {moduleApiReady
+                  ? "Select one or more modules, then add their saved questions."
+                  : "Upload the question template, or add questions manually."}
+              </p>
             </div>
           ) : (
           <div className="space-y-4">
@@ -1925,6 +2144,39 @@ const CreateQuiz = () => {
           )}
         </div>
         <QuizToast show={toast.show} type={toast.type} message={toast.message} />
+        {pendingImportFile && !pendingImportModule && (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/55 px-4 backdrop-blur-[2px]">
+            <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
+              <h2 className="text-lg font-extrabold text-slate-800">This quiz already has questions</h2>
+              <p className="mt-2 text-sm text-slate-600">
+                Choose how to use the uploaded file. Student results already saved stay as they are.
+              </p>
+              <div className="mt-5 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => void importExcel(pendingImportFile, "replace")}
+                  className="rounded-xl bg-[#005EB8] px-4 py-2.5 text-sm font-bold text-white"
+                >
+                  Remove old questions and upload
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void importExcel(pendingImportFile, "append")}
+                  className="rounded-xl border border-[#005EB8] bg-white px-4 py-2.5 text-sm font-bold text-[#005EB8]"
+                >
+                  Add these questions with existing questions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingImportFile(null)}
+                  className="rounded-xl px-4 py-2 text-sm font-semibold text-slate-500"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {pendingAddModules && (
           <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/55 px-4 backdrop-blur-[2px]">
             <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
@@ -1976,7 +2228,9 @@ const CreateQuiz = () => {
             <HelpCircle className="text-[#005EB8]" /> Create Quiz
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            1) Create a module and save questions · 2) Create a quiz · 3) Select modules and add them to the quiz · 4) Publish
+            {moduleApiReady
+              ? "1) Create a module and save questions · 2) Create a quiz · 3) Select modules and add them to the quiz · 4) Publish"
+              : "1) Create quiz (title, description, thumbnail) · 2) Open it · 3) Upload template · 4) Publish"}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -1997,6 +2251,7 @@ const CreateQuiz = () => {
         </div>
       </div>
 
+      {moduleApiReady && (
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <h2 className="mb-3 text-lg font-bold text-slate-800">Quiz modules</h2>
         <div className="mb-3 flex flex-wrap gap-2">
@@ -2049,6 +2304,7 @@ const CreateQuiz = () => {
           </div>
         )}
       </div>
+      )}
 
       {loading ? (
         <p className="text-slate-500">Loading quizzes…</p>
@@ -2056,7 +2312,11 @@ const CreateQuiz = () => {
         <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-10 text-center">
           <ClipboardList className="mx-auto mb-3 text-slate-300" size={36} />
           <p className="font-semibold text-slate-700">No quizzes yet</p>
-          <p className="mt-1 text-sm text-slate-500">Create a quiz, select modules, add their questions, then publish.</p>
+          <p className="mt-1 text-sm text-slate-500">
+            {moduleApiReady
+              ? "Create a quiz, select modules, add their questions, then publish."
+              : "Create a quiz first, then open it to upload questions."}
+          </p>
         </div>
       ) : (
         <section>
