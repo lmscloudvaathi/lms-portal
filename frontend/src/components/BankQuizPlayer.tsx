@@ -10,7 +10,6 @@ import {
   ChevronRight,
   ChevronUp,
   Eye,
-  Lock,
   RotateCcw,
   XCircle,
 } from "lucide-react";
@@ -150,7 +149,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
   const [storageKey, setStorageKey] = useState("");
   const [questionVersion, setQuestionVersion] = useState(1);
   const [draft, setDraft] = useState<QuizDraft | null>(null);
-  const [sectionModal, setSectionModal] = useState(false);
   const [qIndex, setQIndex] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<SubmitResult | null>(null);
@@ -352,7 +350,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     setShowAnswers(false);
     setError("");
     setExitModal(null);
-    setSectionModal(false);
     setPhase("taking");
     await enterFullscreen();
   };
@@ -363,10 +360,11 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     if (window.confirm("Discard your saved answers and start this quiz again?")) void startQuiz();
   };
 
-  const goToNextSection = () => {
-    setSectionModal(false);
-    const next = sections[sectionIndex + 1];
-    if (next) setQIndex(next.start);
+  const goToSection = (idx: number) => {
+    const target = sections[idx];
+    if (!target || idx === sectionIndex) return;
+    const firstBlank = questions.slice(target.start, target.end).findIndex((q) => !isAnswered(q));
+    setQIndex(target.start + Math.max(0, firstBlank));
   };
 
   const leaveToStart = async () => {
@@ -380,7 +378,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
   const confirmExit = async () => {
     const reason = exitModal;
     setExitModal(null);
-    setSectionModal(false);
     await exitFullscreen();
     if (reason === "back") {
       onBack();
@@ -603,8 +600,8 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
                 <li>The quiz opens in fullscreen. Stay in fullscreen until you submit.</li>
                 {sectioned ? (
                   <li>
-                    This quiz has {sections.length} section{sections.length === 1 ? "" : "s"}. Complete them in
-                    order. Finished sections are locked.
+                    This quiz has {sections.length} section{sections.length === 1 ? "" : "s"}. Use the section
+                    list to move between them at any time.
                   </li>
                 ) : null}
                 <li>Use the question number grid to jump between questions{sectioned ? " in the current section" : ""}.</li>
@@ -934,29 +931,36 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
               <p className="mb-2 px-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Sections</p>
               <ol className="space-y-1">
                 {sections.map((section, idx) => {
-                  const done = idx < sectionIndex;
+                  const total = section.end - section.start;
+                  const answered = questions.slice(section.start, section.end).filter((q) => isAnswered(q)).length;
+                  const done = answered === total;
                   const active = idx === sectionIndex;
                   return (
-                    <li
-                      key={section.key}
-                      className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs ${
-                        active
-                          ? "bg-blue-50 font-bold text-[#005EB8]"
-                          : done
-                            ? "text-green-700"
-                            : "text-slate-400"
-                      }`}
-                    >
-                      {done ? (
-                        <CheckCircle size={13} className="shrink-0" />
-                      ) : active ? (
-                        <ChevronRight size={13} className="shrink-0" />
-                      ) : (
-                        <Lock size={12} className="shrink-0" />
-                      )}
-                      <span className="min-w-0 truncate" title={section.title}>
-                        {idx + 1}. {section.title}
-                      </span>
+                    <li key={section.key}>
+                      <button
+                        type="button"
+                        onClick={() => goToSection(idx)}
+                        aria-current={active ? "step" : undefined}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition ${
+                          active
+                            ? "bg-blue-50 font-bold text-[#005EB8]"
+                            : done
+                              ? "text-green-700 hover:bg-slate-50"
+                              : "text-slate-600 hover:bg-slate-50"
+                        }`}
+                      >
+                        {done ? (
+                          <CheckCircle size={13} className="shrink-0" />
+                        ) : (
+                          <ChevronRight size={13} className={`shrink-0 ${active ? "" : "opacity-40"}`} />
+                        )}
+                        <span className="min-w-0 flex-1 truncate" title={section.title}>
+                          {idx + 1}. {section.title}
+                        </span>
+                        <span className="shrink-0 text-[10px] opacity-70">
+                          {answered}/{total}
+                        </span>
+                      </button>
                     </li>
                   );
                 })}
@@ -1089,8 +1093,8 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
           <button
             type="button"
-            disabled={qIndex <= activeSection.start}
-            onClick={() => setQIndex((i) => Math.max(activeSection.start, i - 1))}
+            disabled={qIndex === 0}
+            onClick={() => setQIndex((i) => Math.max(0, i - 1))}
             className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600 disabled:opacity-35"
           >
             <ChevronLeft size={16} /> Prev
@@ -1120,7 +1124,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
             ) : !isLastSection ? (
               <button
                 type="button"
-                onClick={() => setSectionModal(true)}
+                onClick={() => setQIndex(sections[sectionIndex + 1].start)}
                 className="inline-flex items-center gap-1 rounded-xl bg-[#005EB8] px-5 py-2.5 text-sm font-semibold text-white"
               >
                 Next section <ChevronRight size={16} />
@@ -1139,35 +1143,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
         </div>
         {error && <p className="bg-red-50 px-4 py-2 text-center text-sm text-red-600">{error}</p>}
       </div>
-      {sectionModal && !isLastSection && (
-        <div className="absolute inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-sm rounded-xl bg-white p-4 shadow-xl">
-            <h3 className="text-sm font-bold text-slate-900">Finish Section {sectionIndex + 1}?</h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              {sectionBlank > 0
-                ? `${sectionBlank} question${sectionBlank === 1 ? " is" : "s are"} still unanswered. `
-                : ""}
-              You won't be able to return to this section. Next up: {sections[sectionIndex + 1].title}.
-            </p>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSectionModal(false)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={goToNextSection}
-                className="rounded-lg bg-[#005EB8] px-3 py-1.5 text-xs font-bold text-white"
-              >
-                Continue
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       {exitDialog}
     </div>
   );
