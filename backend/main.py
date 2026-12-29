@@ -5983,6 +5983,7 @@ async def submit_bank_quiz(
     )
     db.add(attempt)
     await db.flush()
+    answer_rows: List[dict] = []
 
     for q in questions:
         ans = answer_by_q.get(q.id)
@@ -5997,15 +5998,13 @@ async def submit_bank_quiz(
         total_points += q_points
         earned += pts
         stored = json.dumps(match_map) if q.question_type == "matching" else json.dumps(selected)
-        db.add(
-            models.QuizAnswer(
-                attempt_id=attempt.id,
-                question_id=q.id,
-                selected_option_ids=stored,
-                is_correct=ok,
-                points_awarded=pts,
-            )
-        )
+        answer_rows.append({
+            "attempt_id": attempt.id,
+            "question_id": q.id,
+            "selected_option_ids": stored,
+            "is_correct": ok,
+            "points_awarded": pts,
+        })
         if q.question_type == "matching":
             lefts = [o for o in (q.options or []) if (getattr(o, "match_side", None) or "").lower() == "left"]
             rights = {o.id: o for o in (q.options or []) if (getattr(o, "match_side", None) or "").lower() == "right"}
@@ -6040,6 +6039,8 @@ async def submit_bank_quiz(
             "justification_link": (getattr(q, "justification_link", None) or "").strip() or None,
         })
 
+    # Bulk insert keeps large quiz submissions from timing out on TiDB.
+    await _bulk_insert_rows(db, models.QuizAnswer, answer_rows)
     percent = 0 if total_points == 0 else round((earned / total_points) * 100)
     attempt.score = earned
     attempt.max_score = total_points

@@ -126,10 +126,8 @@ type Props = {
 type Phase = "loading" | "start" | "taking" | "results" | "error";
 
 const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
-  const shellRef = useRef<HTMLDivElement>(null);
-  const allowFsExitRef = useRef(false);
-  const phaseRef = useRef<Phase>("loading");
   const submittedRef = useRef(false);
+  const submittingRef = useRef(false);
 
   const [phase, setPhase] = useState<Phase>("loading");
   const [error, setError] = useState("");
@@ -149,14 +147,14 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
   const [storageKey, setStorageKey] = useState("");
   const [questionVersion, setQuestionVersion] = useState(1);
   const [draft, setDraft] = useState<QuizDraft | null>(null);
+  const [lastAttemptId, setLastAttemptId] = useState<number | null>(null);
+  const [loadingResult, setLoadingResult] = useState(false);
   const [qIndex, setQIndex] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<SubmitResult | null>(null);
-  const [exitModal, setExitModal] = useState<"back" | "fullscreen" | null>(null);
+  const [exitModal, setExitModal] = useState<"back" | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [showAnswers, setShowAnswers] = useState(false);
-
-  phaseRef.current = phase;
 
   const token = () => localStorage.getItem("token");
 
@@ -164,26 +162,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
   const attemptsUrl = `${API_BASE_URL}/quizzes/${quizId}/my-attempts`;
   const submitUrl = `${API_BASE_URL}/quizzes/${quizId}/submit`;
   const questionSignature = useMemo(() => questions.map((q) => q.id).join(","), [questions]);
-
-  const exitFullscreen = useCallback(async () => {
-    allowFsExitRef.current = true;
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-    } catch {
-      /* ignore */
-    }
-    allowFsExitRef.current = false;
-  }, []);
-
-  const enterFullscreen = useCallback(async () => {
-    const el = shellRef.current;
-    if (!el) return;
-    try {
-      if (!document.fullscreenElement) await el.requestFullscreen();
-    } catch {
-      /* browser may block — quiz still usable */
-    }
-  }, []);
 
   const loadMeta = useCallback(async () => {
     setPhase("loading");
@@ -252,6 +230,8 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
           : attemptsRes.data.best_percent
       );
       setPassedBefore(Boolean(attemptsRes.data.passed));
+      const pastAttempts: { id: number }[] = Array.isArray(attemptsRes.data.attempts) ? attemptsRes.data.attempts : [];
+      setLastAttemptId(pastAttempts.length ? Math.max(...pastAttempts.map((a) => Number(a.id) || 0)) : null);
       let saved = key ? readDraft(key) : null;
       const signature = ordered.map((q) => q.id).join(",");
       if (saved && (!allowed || !ordered.length || saved.version !== version || saved.questionIds !== signature)) {
@@ -292,18 +272,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     };
   }, []);
 
-  useEffect(() => {
-    const onFsChange = () => {
-      if (document.fullscreenElement) return;
-      if (allowFsExitRef.current) return;
-      if (phaseRef.current === "taking") {
-        setExitModal("fullscreen");
-      }
-    };
-    document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
-  }, []);
-
   const isAnswered = useCallback(
     (q: QuizQuestion) => {
       if (q.question_type === "matching") {
@@ -331,7 +299,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
   const sectionAnswered = sectionQuestions.filter((q) => isAnswered(q)).length;
   const sectionBlank = sectionQuestions.length - sectionAnswered;
 
-  const beginAttempt = async (saved: QuizDraft | null) => {
+  const beginAttempt = (saved: QuizDraft | null) => {
     if (!canAttempt) return;
     submittedRef.current = false;
     if (saved) {
@@ -351,7 +319,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     setError("");
     setExitModal(null);
     setPhase("taking");
-    await enterFullscreen();
   };
 
   const startQuiz = () => beginAttempt(null);
@@ -367,39 +334,26 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     setQIndex(target.start + Math.max(0, firstBlank));
   };
 
-  const leaveToStart = async () => {
+  const leaveToStart = () => {
     setExitModal(null);
     setShowAnswers(false);
     setResult(null);
-    await exitFullscreen();
     setPhase("start");
   };
 
-  const confirmExit = async () => {
-    const reason = exitModal;
+  const confirmExit = () => {
     setExitModal(null);
-    await exitFullscreen();
-    if (reason === "back") {
-      onBack();
-      return;
-    }
-    if (reason === "fullscreen") {
-      setPhase("start");
-    }
+    onBack();
   };
 
-  const cancelExit = async () => {
-    setExitModal(null);
-    if (phaseRef.current === "taking") await enterFullscreen();
-  };
+  const cancelExit = () => setExitModal(null);
 
   const requestLeave = () => {
     if (phase === "taking") {
-      // Keep modal inside the fullscreen shell (portals to body are invisible in FS)
       setExitModal("back");
       return;
     }
-    void exitFullscreen().then(() => onBack());
+    onBack();
   };
 
   const toggleOption = (question: QuizQuestion, optionId: number) => {
@@ -422,7 +376,66 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     }));
   };
 
+  const fetchAttemptResult = async (attemptId: number, best?: number | null): Promise<SubmitResult> => {
+    const headers = { Authorization: `Bearer ${token()}` };
+    const res = await axios.get(`${API_BASE_URL}/quiz-attempts/${attemptId}`, { headers });
+    const a = res.data;
+    const percent = Number(a.percent || 0);
+    const review: ReviewRow[] = (Array.isArray(a.answers) ? a.answers : []).map((row: ReviewRow) => ({
+      ...row,
+      selected_options: row.selected_options || [],
+      correct_options: row.correct_options || [],
+    }));
+    return {
+      attempt_id: Number(a.id),
+      score: Number(a.score || 0),
+      max_score: Number(a.max_score || 0),
+      percent,
+      best_percent: Math.max(percent, Number(best ?? bestPercent ?? 0)),
+      pass_percent: passPercent,
+      passed: percent >= passPercent,
+      lesson_completed: false,
+      review,
+    };
+  };
+
+  const findNewAttempt = async (): Promise<SubmitResult | null> => {
+    const headers = { Authorization: `Bearer ${token()}` };
+    for (let i = 0; i < 6; i += 1) {
+      try {
+        const res = await axios.get(attemptsUrl, { headers });
+        const list: { id: number }[] = Array.isArray(res.data.attempts) ? res.data.attempts : [];
+        const newest = list.reduce((max, a) => Math.max(max, Number(a.id) || 0), 0);
+        if (newest > (lastAttemptId ?? 0)) return await fetchAttemptResult(newest, res.data.best_percent);
+      } catch {
+        /* retry below */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+    return null;
+  };
+
+  const viewLastResult = async () => {
+    if (!lastAttemptId || loadingResult) return;
+    setLoadingResult(true);
+    setError("");
+    try {
+      const data = await fetchAttemptResult(lastAttemptId);
+      setResult(data);
+      setShowAnswers(true);
+      setPhase("results");
+    } catch (err: any) {
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "Could not load your result.");
+    } finally {
+      setLoadingResult(false);
+    }
+  };
+
   const submitQuiz = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setExitModal(null);
     setSubmitting(true);
     setError("");
     try {
@@ -445,8 +458,19 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
           };
         }),
       };
-      const res = await axios.post(submitUrl, payload, { headers });
-      const data = res.data as SubmitResult;
+      let data: SubmitResult;
+      try {
+        const res = await axios.post(submitUrl, payload, { headers });
+        data = res.data as SubmitResult;
+      } catch (err: any) {
+        const status = err?.response?.status;
+        // The server may have saved the attempt even if the response was lost.
+        const recovered = !status || status >= 500 ? await findNewAttempt() : null;
+        if (!recovered) throw err;
+        data = recovered;
+      }
+      data = { ...data, review: Array.isArray(data.review) ? data.review : [] };
+      setLastAttemptId(data.attempt_id);
       submittedRef.current = true;
       if (storageKey) clearDraft(storageKey);
       setDraft(null);
@@ -462,11 +486,13 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
         return next;
       });
       setPassedBefore(data.best_percent >= data.pass_percent);
-      await exitFullscreen();
+      setExitModal(null);
       setPhase("results");
     } catch (err: any) {
-      setError(err?.response?.data?.detail || "Submit failed.");
+      const detail = err?.response?.data?.detail;
+      setError(typeof detail === "string" ? detail : "Submit failed. Your answers are saved, please try again.");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -498,9 +524,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
       <div className="w-full max-w-sm rounded-xl bg-white p-4 shadow-xl">
         <h3 className="text-sm font-bold text-slate-900">Leave quiz?</h3>
         <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-          {exitModal === "fullscreen"
-            ? "You left fullscreen. Click OK to return to instructions, or Cancel to continue in fullscreen."
-            : "Your answers are saved on this device. You can resume the test later. OK will exit the quiz."}
+          Your answers are saved on this device. You can resume the test later. OK will exit the quiz.
         </p>
         <div className="mt-4 flex justify-end gap-2">
           <button
@@ -524,7 +548,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
 
   if (phase === "loading") {
     return (
-      <div ref={shellRef} className="fixed inset-0 z-[200] flex flex-col bg-white">
+      <div className="fixed inset-0 z-[200] flex flex-col bg-white">
         {topBar}
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-slate-400">
           <div className="h-9 w-9 animate-spin rounded-full border-[3px] border-[#005EB8] border-t-transparent" />
@@ -536,7 +560,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
 
   if (phase === "error") {
     return (
-      <div ref={shellRef} className="fixed inset-0 z-[200] flex flex-col bg-white">
+      <div className="fixed inset-0 z-[200] flex flex-col bg-white">
         {topBar}
         <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
           <XCircle className="text-red-500" size={36} />
@@ -555,7 +579,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
 
   if (phase === "start") {
     return (
-      <div ref={shellRef} className="fixed inset-0 z-[200] flex flex-col bg-slate-50">
+      <div className="fixed inset-0 z-[200] flex flex-col bg-slate-50">
         {topBar}
         <div className="flex flex-1 items-start justify-center overflow-y-auto px-3 py-3 sm:px-5 sm:py-4">
           <div className="my-auto w-full max-w-lg rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
@@ -597,7 +621,6 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
             <div className="mb-3 rounded-lg border border-slate-200 bg-white p-2.5">
               <p className="mb-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">Before you begin</p>
               <ul className="list-disc space-y-0.5 pl-4 text-[11px] leading-snug text-slate-600">
-                <li>The quiz opens in fullscreen. Stay in fullscreen until you submit.</li>
                 {sectioned ? (
                   <li>
                     This quiz has {sections.length} section{sections.length === 1 ? "" : "s"}. Use the section
@@ -607,7 +630,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
                 <li>Use the question number grid to jump between questions{sectioned ? " in the current section" : ""}.</li>
                 <li>Your answers are saved on this device, so you can resume if the browser closes.</li>
                 <li>Answered = green; unanswered = blank. Review before submit.</li>
-                <li>Leaving fullscreen or Back needs confirmation (OK).</li>
+                <li>Leaving the quiz with Exit needs confirmation (OK).</li>
                 <li>Best score counts toward the pass mark ({passPercent}%).</li>
                 <li>
                   Attempts: <span className="font-semibold text-slate-800">{attemptLabel}</span>
@@ -651,6 +674,17 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
                 {attemptCount > 0 ? "Retake quiz" : "Start quiz"}
               </button>
             )}
+            {lastAttemptId ? (
+              <button
+                type="button"
+                disabled={loadingResult}
+                onClick={() => void viewLastResult()}
+                className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                <Eye size={13} /> {loadingResult ? "Loading result…" : "View last result"}
+              </button>
+            ) : null}
+            {error ? <p className="mt-2 text-center text-xs font-medium text-red-600">{error}</p> : null}
           </div>
         </div>
         {exitDialog}
@@ -666,7 +700,8 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
     const quizAttemptsLeft =
       maxAttempts == null ? null : Math.max(0, attemptsRemaining ?? maxAttempts - attemptCount);
     const reviewById = new Map(result.review.map((row) => [row.question_id, row]));
-    const reviewGroups = sectioned
+    const groupedResults = sectioned && questions.every((q) => reviewById.has(q.id));
+    const reviewGroups = groupedResults
       ? sections.map((section, idx) => {
           const rows = questions
             .slice(section.start, section.end)
@@ -683,7 +718,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
         })
       : [{ key: "all", label: "", offset: 0, rows: result.review, score: result.score, max: result.max_score }];
     return (
-      <div ref={shellRef} className="fixed inset-0 z-[200] flex flex-col bg-slate-50">
+      <div className="fixed inset-0 z-[200] flex flex-col bg-slate-50">
         {topBar}
         <div className="flex-1 overflow-y-auto">
           <div className="mx-auto max-w-xl px-4 py-6 sm:py-8">
@@ -742,7 +777,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
                 </div>
               </div>
 
-              {sectioned && (
+              {groupedResults && (
                 <div className="mt-4 space-y-1.5 border-t border-slate-100 pt-3">
                   <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Section scores</p>
                   {reviewGroups.map((group) => (
@@ -782,7 +817,7 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
               )}
               <button
                 type="button"
-                onClick={() => void exitFullscreen().then(() => onBack())}
+                onClick={onBack}
                 className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 Exit quiz
@@ -899,7 +934,8 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
           : "Choose one";
 
   return (
-    <div ref={shellRef} className="fixed inset-0 z-[200] flex bg-slate-100">
+    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-100 p-2 sm:p-6">
+    <div className="relative flex h-full max-h-[820px] w-full max-w-5xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-lg">
       {/* Side panel — question grid */}
       <aside
         className={`${
@@ -1106,12 +1142,10 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
                           <button
                 type="button"
                 disabled={submitting}
-                onClick={() => {
-                  if (window.confirm("End this quiz and show your results?")) void submitQuiz();
-                }}
+                onClick={() => void submitQuiz()}
                 className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 disabled:opacity-60"
               >
-                End Quiz
+                {submitting && qIndex < questions.length - 1 ? "Ending…" : "End Quiz"}
               </button>
             {qIndex < activeSection.end - 1 ? (
               <button
@@ -1143,7 +1177,14 @@ const BankQuizPlayer = ({ quizId, lessonTitle, onBack }: Props) => {
         </div>
         {error && <p className="bg-red-50 px-4 py-2 text-center text-sm text-red-600">{error}</p>}
       </div>
+      {submitting && (
+        <div className="absolute inset-0 z-[10001] flex flex-col items-center justify-center gap-3 bg-black/50">
+          <div className="h-9 w-9 animate-spin rounded-full border-[3px] border-white border-t-transparent" />
+          <p className="text-sm font-semibold text-white">Preparing your results…</p>
+        </div>
+      )}
       {exitDialog}
+    </div>
     </div>
   );
 };
