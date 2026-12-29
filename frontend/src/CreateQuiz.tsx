@@ -1351,7 +1351,6 @@ const CreateQuiz = () => {
         </div>
         <p className="mb-3 line-clamp-2 text-sm text-slate-500">{q.description || "No description"}</p>
         <p className="mb-4 text-xs font-semibold text-slate-400">
-          {moduleApiReady && q.module_title ? `${q.module_title} · ` : ""}
           {q.question_count} question{q.question_count === 1 ? "" : "s"} · Pass {q.pass_percent}%
           {moduleApiReady ? (Number(q.price || 0) > 0 ? ` · ₹${q.price}` : " · Free") : ""}
         </p>

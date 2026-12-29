@@ -1604,7 +1604,6 @@ const StudentDashboard = () => {
                                                     {quiz.description || "Standalone quiz"}
                                                 </p>
                                                 <p className="mb-4 mt-3 text-xs font-semibold text-slate-400">
-                                                    {quiz.module_title ? `${quiz.module_title} · ` : ""}
                                                     {quiz.question_count} question{quiz.question_count === 1 ? "" : "s"} · Pass {quiz.pass_percent}%
                                                     {quiz.best_percent != null ? ` · Best ${quiz.best_percent}%` : ""}
                                                     {" · "}
