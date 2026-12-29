@@ -215,6 +215,8 @@ async def _ensure_quiz_columns(conn):
             "ALTER TABLE quizzes ADD COLUMN module_id INTEGER",
             "ALTER TABLE quizzes ADD COLUMN restrict_to_assigned INTEGER DEFAULT 0",
             "ALTER TABLE quiz_questions ADD COLUMN quiz_module_id INTEGER",
+            "ALTER TABLE quiz_questions ADD COLUMN source_module_id INTEGER",
+            "ALTER TABLE quiz_questions ADD COLUMN source_module_title VARCHAR(255)",
         )
         for stmt in extra:
             try:
@@ -247,6 +249,8 @@ async def _ensure_quiz_columns(conn):
         "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS module_id INTEGER;",
         "ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS restrict_to_assigned TINYINT(1) DEFAULT 0;",
         "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS quiz_module_id INTEGER;",
+        "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS source_module_id INTEGER;",
+        "ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS source_module_title VARCHAR(255);",
         "ALTER TABLE quiz_questions MODIFY content_item_id INT NULL;",
         "ALTER TABLE quiz_attempts MODIFY content_item_id INT NULL;",
     )
@@ -521,6 +525,8 @@ class QuizQuestionInput(BaseModel):
     explanation: Optional[str] = None
     justification: Optional[str] = None
     justification_link: Optional[str] = None
+    source_module_id: Optional[int] = None
+    source_module_title: Optional[str] = None
 
 
 class QuizPutRequest(BaseModel):
@@ -3954,6 +3960,98 @@ def _apply_quiz_access_payload(payload: dict, access: dict) -> dict:
     return payload
 
 
+async def _resolve_bank_quiz_modules(
+    quiz: models.Quiz,
+    questions: List[models.QuizQuestion],
+    db: AsyncSession,
+) -> Tuple[List[int], Dict[int, Tuple[int, str]]]:
+    """Return (module order, {question_id: (module_id, module_title)}) for a bank quiz."""
+    sel_res = await db.execute(
+        select(models.QuizModuleSelection.module_id)
+        .where(models.QuizModuleSelection.quiz_id == quiz.id)
+        .order_by(models.QuizModuleSelection.id)
+    )
+    order = [int(mid) for mid in sel_res.scalars().all() if mid]
+    if not order and getattr(quiz, "module_id", None):
+        order = [int(quiz.module_id)]
+
+    tagged = [q for q in questions if getattr(q, "source_module_id", None)]
+    if tagged:
+        for q in tagged:
+            if int(q.source_module_id) not in order:
+                order.append(int(q.source_module_id))
+        title_res = await db.execute(
+            select(models.QuizModule.id, models.QuizModule.title).where(models.QuizModule.id.in_(order))
+        )
+        titles = {int(mid): title for mid, title in title_res.all()}
+        mapping = {}
+        for q in tagged:
+            mid = int(q.source_module_id)
+            title = titles.get(mid) or getattr(q, "source_module_title", None) or f"Module {mid}"
+            mapping[q.id] = (mid, title)
+        return order, mapping
+
+    if not order or not questions:
+        return order, {}
+
+    # Older quizzes were copied without a module tag, so match on question text.
+    title_res = await db.execute(
+        select(models.QuizModule.id, models.QuizModule.title).where(models.QuizModule.id.in_(order))
+    )
+    titles = {int(mid): title for mid, title in title_res.all()}
+    order = [mid for mid in order if mid in titles]
+    if not order:
+        return order, {}
+    bank_res = await db.execute(
+        select(models.QuizQuestion.quiz_module_id, models.QuizQuestion.prompt)
+        .where(models.QuizQuestion.quiz_module_id.in_(order))
+    )
+    prompts: Dict[int, set] = {mid: set() for mid in order}
+    for mid, prompt in bank_res.all():
+        prompts[int(mid)].add((prompt or "").strip().lower())
+
+    mapping = {}
+    current = 0
+    for q in questions:
+        key = (q.prompt or "").strip().lower()
+        candidates = list(range(current, len(order))) + list(range(0, current))
+        for idx in candidates:
+            mid = order[idx]
+            if key in prompts[mid]:
+                mapping[q.id] = (mid, titles[mid])
+                current = idx
+                break
+    return order, mapping
+
+
+async def _build_bank_quiz_sections(
+    quiz: models.Quiz,
+    questions: List[models.QuizQuestion],
+    db: AsyncSession,
+) -> List[dict]:
+    order, mapping = await _resolve_bank_quiz_modules(quiz, questions, db)
+    if not mapping:
+        return []
+    grouped: Dict[int, List[int]] = {}
+    titles: Dict[int, str] = {}
+    other: List[int] = []
+    for q in questions:
+        hit = mapping.get(q.id)
+        if hit:
+            grouped.setdefault(hit[0], []).append(q.id)
+            titles[hit[0]] = hit[1]
+        else:
+            other.append(q.id)
+    sections = [
+        {"module_id": mid, "title": titles[mid], "question_ids": grouped[mid]}
+        for mid in order
+        if mid in grouped
+    ]
+    if other:
+        sections.append({"module_id": None, "title": "Other questions", "question_ids": other})
+    return sections
+
+
 async def _serialize_bank_quiz(
     quiz: models.Quiz,
     db: AsyncSession,
@@ -3971,6 +4069,11 @@ async def _serialize_bank_quiz(
         questions = await _load_bank_quiz_questions(quiz.id, db)
         q_count = len(questions)
         questions_payload = [_serialize_quiz_question(q, include_correct=include_correct) for q in questions]
+        _, module_map = await _resolve_bank_quiz_modules(quiz, questions, db)
+        for row in questions_payload:
+            hit = module_map.get(row["id"])
+            row["source_module_id"] = hit[0] if hit else None
+            row["source_module_title"] = hit[1] if hit else None
     else:
         count_res = await db.execute(
             select(func.count())
@@ -3997,7 +4100,9 @@ async def _serialize_bank_quiz(
         "restrict_to_assigned": bool(getattr(quiz, "restrict_to_assigned", False)),
     }
     sel_res = await db.execute(
-        select(models.QuizModuleSelection.module_id).where(models.QuizModuleSelection.quiz_id == quiz.id)
+        select(models.QuizModuleSelection.module_id)
+        .where(models.QuizModuleSelection.quiz_id == quiz.id)
+        .order_by(models.QuizModuleSelection.id)
     )
     module_ids = [int(mid) for mid in sel_res.scalars().all() if mid]
     if not module_ids and getattr(quiz, "module_id", None):
@@ -4133,6 +4238,12 @@ async def _insert_questions_for_owner(
             "justification_link": jlink,
             "is_active": True,
         })
+        if quiz_id is not None:
+            source_id = q_in.source_module_id or None
+            question_rows[-1]["source_module_id"] = source_id
+            question_rows[-1]["source_module_title"] = (
+                ((q_in.source_module_title or "").strip()[:255] or None) if source_id else None
+            )
         prepared.append(options_in)
 
     if not prepared:
@@ -5265,9 +5376,21 @@ async def add_modules_to_bank_quiz(
                 status_code=400,
                 detail=f"Module '{module.title}' has no saved questions yet.",
             )
-        copied.extend(_questions_to_input(questions))
+        for item in _questions_to_input(questions):
+            item.source_module_id = module.id
+            item.source_module_title = module.title
+            item.order = len(copied)
+            copied.append(item)
     existing_count = await _count_active_questions_for_owner(db, quiz_id=quiz.id)
     if existing_count and mode_norm == "append":
+        existing_questions = await _load_bank_quiz_questions(quiz.id, db)
+        if not any(getattr(q, "source_module_id", None) for q in existing_questions):
+            _, legacy_map = await _resolve_bank_quiz_modules(quiz, existing_questions, db)
+            for q in existing_questions:
+                hit = legacy_map.get(q.id)
+                if hit:
+                    q.source_module_id, q.source_module_title = hit
+            await db.flush()
         await _append_questions_for_quiz(db, quiz, copied)
     else:
         await _replace_questions_for_owner(db, copied, quiz_id=quiz.id, quiz=quiz)
@@ -5786,6 +5909,9 @@ async def take_bank_quiz(
         "can_attempt": stats["can_attempt"],
         "question_count": len(questions),
         "questions": [_serialize_quiz_question(q, include_correct=False) for q in questions],
+        "sections": await _build_bank_quiz_sections(quiz, questions, db),
+        "question_version": stats["question_version"],
+        "user_id": current_user.id,
     }
 
 

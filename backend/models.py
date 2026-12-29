@@ -167,6 +167,9 @@ class QuizQuestion(Base):
     content_item_id = Column(Integer, ForeignKey("content_items.id"), nullable=True, index=True)
     quiz_id = Column(Integer, ForeignKey("quizzes.id"), nullable=True, index=True)
     quiz_module_id = Column(Integer, ForeignKey("quiz_modules.id"), nullable=True, index=True)
+    # Module a bank-quiz question was copied from; groups the quiz into sections
+    source_module_id = Column(Integer, nullable=True)
+    source_module_title = Column(String(255), nullable=True)
     prompt = Column(Text, nullable=False)
     # single | true_false | multi | matching
     question_type = Column(String(32), nullable=False, default="single")

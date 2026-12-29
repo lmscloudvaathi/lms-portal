@@ -35,6 +35,8 @@ type QuizQuestionDraft = {
   explanation?: string;
   justification?: string;
   justification_link?: string;
+  source_module_id?: number | null;
+  source_module_title?: string | null;
 };
 
 type BankQuiz = {
@@ -61,6 +63,8 @@ type BankQuiz = {
     explanation?: string | null;
     justification?: string | null;
     justification_link?: string | null;
+    source_module_id?: number | null;
+    source_module_title?: string | null;
     options: Array<{
       id: number;
       label: string;
@@ -455,6 +459,7 @@ const CreateQuiz = () => {
   const [pendingAddModules, setPendingAddModules] = useState(false);
   const [moduleQuestions, setModuleQuestions] = useState<NonNullable<BankQuiz["questions"]>>([]);
   const [selectedModuleIds, setSelectedModuleIds] = useState<number[]>([]);
+  const [sectionOrder, setSectionOrder] = useState<number[]>([]);
   const [moduleMenuOpen, setModuleMenuOpen] = useState(false);
   const moduleMenuRef = useRef<HTMLDivElement | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -563,6 +568,7 @@ const CreateQuiz = () => {
     setPendingStudentIds([]);
     setAssignAccessType("granted");
     setSelectedModuleIds([]);
+    setSectionOrder([]);
     setModuleMenuOpen(false);
     setPendingAddModules(false);
     setQuestions([emptyQuestion("single")]);
@@ -582,6 +588,8 @@ const CreateQuiz = () => {
       explanation: item.explanation || "",
       justification: item.justification || "",
       justification_link: item.justification_link || "",
+      source_module_id: item.source_module_id ?? null,
+      source_module_title: item.source_module_title ?? null,
       options: (item.options || []).map((o) => ({
         label: o.label,
         is_correct: Boolean(o.is_correct),
@@ -647,6 +655,7 @@ const CreateQuiz = () => {
       setPendingStudentIds([]);
       setModuleId(q.module_id != null ? String(q.module_id) : "");
       setSelectedModuleIds(Array.isArray(q.module_ids) ? q.module_ids : q.module_id ? [q.module_id] : []);
+      setSectionOrder(Array.isArray(q.module_ids) ? q.module_ids : q.module_id ? [q.module_id] : []);
       setActiveModuleId(null);
       setRestrictToAssigned(Boolean(q.restrict_to_assigned));
       if (moduleApiReadyRef.current) {
@@ -672,6 +681,8 @@ const CreateQuiz = () => {
             explanation: item.explanation || "",
             justification: item.justification || "",
             justification_link: item.justification_link || "",
+            source_module_id: item.source_module_id ?? null,
+            source_module_title: item.source_module_title ?? null,
             options: (item.options || []).map((o) => ({
               label: o.label,
               is_correct: Boolean(o.is_correct),
@@ -900,6 +911,8 @@ const CreateQuiz = () => {
               explanation: (q.explanation || "").trim() || null,
               justification: (q.justification || "").trim() || null,
               justification_link: (q.justification_link || "").trim() || null,
+              source_module_id: q.source_module_id ?? null,
+              source_module_title: q.source_module_title ?? null,
               options: q.options.map((o, oi) => ({
                 label: o.label.trim(),
                 is_correct: Boolean(o.is_correct),
@@ -1039,6 +1052,27 @@ const CreateQuiz = () => {
     }
   };
 
+  const quizSections = (() => {
+    const groups = new Map<number, { key: string; title: string; count: number }>();
+    let otherCount = 0;
+    for (const q of questions) {
+      if (!q.prompt.trim()) continue;
+      const mid = q.source_module_id;
+      if (!mid) {
+        otherCount += 1;
+        continue;
+      }
+      const group = groups.get(mid);
+      if (group) group.count += 1;
+      else groups.set(mid, { key: String(mid), title: q.source_module_title || `Module ${mid}`, count: 1 });
+    }
+    if (!groups.size) return [];
+    const ids = [...sectionOrder.filter((id) => groups.has(id)), ...[...groups.keys()].filter((id) => !sectionOrder.includes(id))];
+    const list = ids.map((id) => groups.get(id)!);
+    if (otherCount) list.push({ key: "other", title: "Other questions", count: otherCount });
+    return list;
+  })();
+
   const toggleSelectedModule = (moduleId: number) => {
     setSelectedModuleIds((prev) =>
       prev.includes(moduleId) ? prev.filter((id) => id !== moduleId) : [...prev, moduleId]
@@ -1065,6 +1099,7 @@ const CreateQuiz = () => {
       const q: BankQuiz = res.data;
       if (q.questions?.length) setQuestions(mapBankQuestions(q.questions));
       setSelectedModuleIds(Array.isArray(q.module_ids) ? q.module_ids : selectedModuleIds);
+      setSectionOrder(Array.isArray(q.module_ids) ? q.module_ids : selectedModuleIds);
       triggerToast("Module questions added to the quiz.", "success");
       await loadList();
     } catch (e: any) {
@@ -1158,7 +1193,13 @@ const CreateQuiz = () => {
   };
 
   const setQuestionType = (index: number, type: QuizQuestionType) => {
-    setQuestions((prev) => prev.map((q, i) => (i === index ? emptyQuestion(type) : q)));
+    setQuestions((prev) =>
+      prev.map((q, i) =>
+        i === index
+          ? { ...emptyQuestion(type), source_module_id: q.source_module_id, source_module_title: q.source_module_title }
+          : q
+      )
+    );
   };
 
   const metaProps: MetaFieldsProps = {
@@ -1705,7 +1746,7 @@ const CreateQuiz = () => {
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <h2 className="mb-1 text-lg font-bold text-slate-800">Add modules to quiz</h2>
           <p className="mb-4 text-sm text-slate-500">
-            Select one or more modules. Their saved questions will be added into this quiz.
+            Select one or more modules. Each module becomes a section of this quiz, in the order you select them.
           </p>
           {modules.length === 0 ? (
             <p className="text-sm text-slate-400">No modules yet. Create a module and save questions there first.</p>
@@ -1762,6 +1803,23 @@ const CreateQuiz = () => {
               >
                 Add to quiz
               </button>
+              {quizSections.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <p className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Quiz sections</p>
+                  <ol className="space-y-1 text-sm text-slate-700">
+                    {quizSections.map((section, index) => (
+                      <li key={section.key} className="flex justify-between gap-3">
+                        <span className="min-w-0 truncate">
+                          <span className="font-semibold">Section {index + 1}:</span> {section.title}
+                        </span>
+                        <span className="shrink-0 text-xs text-slate-400">
+                          {section.count} question{section.count === 1 ? "" : "s"}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
             </div>
           )}
         </div>

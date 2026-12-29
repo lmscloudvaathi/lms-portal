@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import axios from "axios";
 import API_BASE_URL from "./config";
-import NativeQuizPlayer from "./components/NativeQuizPlayer";
+import BankQuizPlayer from "./components/BankQuizPlayer";
 import { getValidSession } from "./utils/session";
 import { payToUnlockQuiz, quizPaymentErrorMessage } from "./utils/quizPayment";
 
@@ -129,7 +129,7 @@ const BankQuizTake = () => {
   }
 
   return (
-    <NativeQuizPlayer
+    <BankQuizPlayer
       key={reloadKey}
       quizId={id}
       lessonTitle={title}
